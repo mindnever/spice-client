@@ -1,0 +1,17 @@
+[package]
+name = "spice-codecs"
+description = "Pure-Rust decoders for SPICE image formats (QUIC, LZ, GLZ, LZ4, JPEG)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+lz4_flex.workspace = true
+zune-jpeg.workspace = true
+zune-core.workspace = true
+miniz_oxide.workspace = true
+
+[lints]
+workspace = true

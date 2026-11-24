@@ -1,0 +1,13 @@
+[package]
+name = "spice-proto"
+description = "SPICE remote-display protocol: wire types, link handshake and message (de)serialisation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true
