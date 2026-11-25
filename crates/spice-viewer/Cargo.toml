@@ -16,6 +16,15 @@ winit.workspace = true
 softbuffer.workspace = true
 arboard.workspace = true
 clap.workspace = true
+keyring.workspace = true
+fontdue.workspace = true
+epaint_default_fonts.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+block2.workspace = true
 
 [lints]
 workspace = true

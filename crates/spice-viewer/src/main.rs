@@ -1,16 +1,16 @@
 //! `spice-viewer`: a native SPICE remote desktop client.
 
 mod app;
+mod keychain;
 mod keymap;
 mod render;
-
-use std::io::BufRead;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+mod ui;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use spice_session::{Config, Session, SessionEvent};
+use spice_session::Config;
+use std::io::BufRead;
+use std::path::PathBuf;
 use winit::event_loop::EventLoop;
 
 #[derive(Debug, Parser)]
@@ -27,7 +27,8 @@ struct Cli {
     /// TLS port.
     #[arg(long)]
     tls_port: Option<u16>,
-    /// Read the password from the first line of standard input.
+    /// Read the password from the first line of standard input. Without a
+    /// password the viewer uses a saved one, or asks if the server needs one.
     #[arg(long)]
     password_stdin: bool,
     /// CA certificate (PEM) used to verify the server.
@@ -86,21 +87,15 @@ fn main() -> Result<()> {
         .init();
     let cli = Cli::parse();
     let config = build_config(&cli)?;
-    let title = config.title.clone().unwrap_or_else(|| format!("{} - SPICE", config.host));
 
     let runtime = tokio::runtime::Runtime::new().context("starting runtime")?;
-    let event_loop = EventLoop::<SessionEvent>::with_user_event().build().context("creating event loop")?;
-    let proxy = Mutex::new(event_loop.create_proxy());
-    let sink = Arc::new(move |event| {
-        let _ = proxy.lock().expect("proxy lock").send_event(event);
-    });
-
-    let handle = runtime.block_on(Session::connect(config, sink)).context("connecting")?;
-    let mut app = app::App::new(handle, title, !cli.no_resize_guest);
+    let event_loop = EventLoop::<app::AppEvent>::with_user_event().build().context("creating event loop")?;
+    let connector = app::Connector { runtime: runtime.handle().clone(), proxy: event_loop.create_proxy(), config };
+    let mut app = app::App::new(connector, !cli.no_resize_guest);
     event_loop.run_app(&mut app).context("event loop")?;
     runtime.shutdown_timeout(std::time::Duration::from_millis(500));
     match app.exit_error() {
-        Some(e) => bail!("disconnected: {e}"),
+        Some(e) => bail!("{e}"),
         None => Ok(()),
     }
 }

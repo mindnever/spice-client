@@ -4,25 +4,92 @@ use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use spice_session::{CursorShape, MouseButton, MouseMode, SessionEvent, SessionHandle, SharedSurface};
+use std::sync::Mutex;
+
+use spice_session::{Config, CursorShape, MouseButton, MouseMode, Session, SessionEvent, SessionHandle, SharedSurface};
 use tracing::{info, warn};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::KeyEvent;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorGrabMode, CustomCursor, Fullscreen, Window, WindowId};
 
-use crate::keymap;
 use crate::render::{self, Area, Viewport};
+use crate::ui::{self, Canvas, PasswordReply, Prompt, PromptAction, Text};
+use crate::{keychain, keymap};
 
 type Surface = softbuffer::Surface<Arc<Window>, Arc<Window>>;
+
+/// How long the guest display must stay unchanged before startup sizing ends.
+const SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Pixels of trackpad scrolling that make one wheel "click".
 const PIXELS_PER_WHEEL_STEP: f64 = 40.0;
 
+/// Events delivered to the UI thread.
+#[derive(Debug)]
+pub enum AppEvent {
+    Session(SessionEvent),
+    /// Outcome of a connection attempt.
+    Connected(Result<SessionHandle, spice_session::Error>),
+    /// The guest display stopped changing during startup (see `App::settle`).
+    Settle(u64),
+    /// Answer from the native password dialog (`None` if cancelled).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Password(Option<PasswordReply>),
+}
+
+/// Where the password for the current connection attempt came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PasswordSource {
+    /// Command line, environment, URI or `.vv` file.
+    Given,
+    /// The credential store.
+    Saved,
+    /// No password (the server may not need one).
+    Empty,
+    /// Typed into the password dialog.
+    Typed { password: String, remember: bool },
+}
+
+/// Starts connection attempts on the async runtime.
+pub struct Connector {
+    pub runtime: tokio::runtime::Handle,
+    pub proxy: EventLoopProxy<AppEvent>,
+    pub config: Config,
+}
+
+impl Connector {
+    fn connect(&self, password: Option<String>) {
+        let mut config = self.config.clone();
+        config.password = password;
+        let proxy = Mutex::new(self.proxy.clone());
+        let result_proxy = self.proxy.clone();
+        let sink = Arc::new(move |event| {
+            let _ = proxy.lock().expect("proxy lock").send_event(AppEvent::Session(event));
+        });
+        self.runtime.spawn(async move {
+            let result = Session::connect(config, sink).await;
+            let _ = result_proxy.send_event(AppEvent::Connected(result));
+        });
+    }
+}
+
 pub struct App {
-    session: SessionHandle,
+    connector: Connector,
+    /// Credential-store account of this server.
+    account: String,
+    password_source: PasswordSource,
+    session: Option<SessionHandle>,
+    /// The drawn password dialog (platforms without a native one).
+    prompt: Option<Prompt>,
+    /// Shown while there is no guest display yet.
+    status: String,
+    text: Option<Text>,
+    /// Last pointer position in window pixels (for dialog clicks).
+    pointer: (f64, f64),
     title: String,
     resize_guest: bool,
 
@@ -43,8 +110,11 @@ pub struct App {
     pressed_keys: HashSet<u16>,
 
     agent_connected: bool,
-    /// The window has been sized to the guest display at least once.
-    window_sized: bool,
+    /// Startup phase: the window adopts the guest's display size. It ends
+    /// once the display has been stable for `SETTLE_DELAY`.
+    startup: bool,
+    /// Identifies the latest scheduled `Settle` event; older ones are stale.
+    settle_generation: u64,
     /// Size we asked the window manager for; the matching `Resized` event is
     /// ours, not the user's, and must not be sent back to the guest.
     pending_window_size: Option<PhysicalSize<u32>>,
@@ -55,10 +125,21 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(session: SessionHandle, title: String, resize_guest: bool) -> Self {
+    pub fn new(connector: Connector, resize_guest: bool) -> Self {
         let clipboard = arboard::Clipboard::new().map_err(|e| warn!("clipboard unavailable: {e}")).ok();
+        let config = &connector.config;
+        let title = config.title.clone().unwrap_or_else(|| format!("{} - SPICE", config.host));
+        let account = keychain::account(config);
+        let password_source = if config.password.is_some() { PasswordSource::Given } else { PasswordSource::Empty };
         Self {
-            session,
+            connector,
+            account,
+            password_source,
+            session: None,
+            prompt: None,
+            status: String::new(),
+            text: None,
+            pointer: (0.0, 0.0),
             title,
             resize_guest,
             window: None,
@@ -75,7 +156,8 @@ impl App {
             modifiers: ModifiersState::empty(),
             pressed_keys: HashSet::new(),
             agent_connected: false,
-            window_sized: false,
+            startup: true,
+            settle_generation: 0,
             pending_window_size: None,
             clipboard,
             clipboard_last: None,
@@ -89,6 +171,139 @@ impl App {
 
     fn window(&self) -> Option<&Arc<Window>> {
         self.window.as_ref()
+    }
+
+    fn redraw_later(&self) {
+        if let Some(w) = self.window() {
+            w.request_redraw();
+        }
+    }
+
+    // ----- connecting and authentication ------------------------------------
+
+    /// First connection attempt: an explicit password, else a saved one, else none.
+    fn start(&mut self) {
+        let given = self.connector.config.password.clone();
+        let password = match given {
+            Some(pw) => Some(pw),
+            None => {
+                let saved = keychain::load(&self.account);
+                if saved.is_some() {
+                    self.password_source = PasswordSource::Saved;
+                }
+                saved
+            }
+        };
+        self.status = format!("Connecting to {}…", self.account);
+        self.connector.connect(password);
+    }
+
+    /// Asks the user for a password: a native dialog where available,
+    /// otherwise one drawn in the window.
+    fn ask_password(&mut self, error: Option<String>, remember: bool) {
+        self.status = "Password required".to_owned();
+        #[cfg(target_os = "macos")]
+        {
+            let proxy = self.connector.proxy.clone();
+            ui::ask_password(&self.account, error.as_deref(), remember, move |reply| {
+                let _ = proxy.send_event(AppEvent::Password(reply));
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.prompt = Some(Prompt::new(self.account.clone(), remember, error));
+        }
+        self.redraw_later();
+    }
+
+    /// Connects with the password the user entered, or quits if cancelled.
+    fn password_entered(&mut self, event_loop: &ActiveEventLoop, reply: Option<PasswordReply>) {
+        let Some(PasswordReply { password, remember }) = reply else {
+            event_loop.exit();
+            return;
+        };
+        self.status = format!("Connecting to {}…", self.account);
+        self.password_source = PasswordSource::Typed { password: password.clone(), remember };
+        self.connector.connect(Some(password));
+        self.redraw_later();
+    }
+
+    fn connected(&mut self, event_loop: &ActiveEventLoop, result: Result<SessionHandle, spice_session::Error>) {
+        match result {
+            Ok(session) => {
+                info!("connected");
+                self.session = Some(session);
+                self.prompt = None;
+                if let PasswordSource::Typed { password, remember } = &self.password_source {
+                    let (account, password, remember) = (self.account.clone(), password.clone(), *remember);
+                    // Credential stores may block (e.g. a Keychain access dialog).
+                    self.connector.runtime.spawn_blocking(move || {
+                        if remember {
+                            keychain::store(&account, &password);
+                        } else {
+                            keychain::forget(&account);
+                        }
+                    });
+                }
+            }
+            Err(e) if e.is_auth_failure() => {
+                let (remember, error) = match &self.password_source {
+                    PasswordSource::Empty => (false, None),
+                    PasswordSource::Saved => (true, Some("The saved password was not accepted".to_owned())),
+                    PasswordSource::Given => (false, Some("Wrong password, try again".to_owned())),
+                    PasswordSource::Typed { remember, .. } => (*remember, Some("Wrong password, try again".to_owned())),
+                };
+                info!("server requires a password");
+                self.ask_password(error, remember);
+            }
+            // After the user typed a password, let them retry other failures too.
+            Err(e) if matches!(self.password_source, PasswordSource::Typed { .. }) => {
+                let PasswordSource::Typed { remember, .. } = self.password_source else { unreachable!() };
+                warn!("connection failed: {e}");
+                self.ask_password(Some(e.to_string()), remember);
+            }
+            Err(e) => {
+                self.exit_error = Some(format!("cannot connect: {e}"));
+                event_loop.exit();
+            }
+        }
+        self.redraw_later();
+    }
+
+    fn prompt_action(&mut self, event_loop: &ActiveEventLoop, action: PromptAction) {
+        match action {
+            PromptAction::None => {}
+            PromptAction::Cancel => self.password_entered(event_loop, None),
+            PromptAction::Submit => {
+                let Some(prompt) = &self.prompt else { return };
+                let reply = PasswordReply { password: prompt.password.clone(), remember: prompt.remember };
+                self.password_entered(event_loop, Some(reply));
+            }
+        }
+        self.redraw_later();
+    }
+
+    fn prompt_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) {
+        if event.state != ElementState::Pressed {
+            return;
+        }
+        let paste = event.physical_key == PhysicalKey::Code(KeyCode::KeyV)
+            && (self.modifiers.super_key() || self.modifiers.control_key());
+        let Some(prompt) = self.prompt.as_mut() else { return };
+        let action = if paste {
+            if let Some(text) = self.clipboard.as_mut().and_then(|c| c.get_text().ok())
+                && !prompt.busy
+            {
+                prompt.insert(&text);
+            }
+            PromptAction::None
+        } else if self.modifiers.super_key() || self.modifiers.control_key() {
+            PromptAction::None // other shortcuts are not text
+        } else {
+            prompt.key(&event.logical_key, event.text.as_deref())
+        };
+        self.prompt_action(event_loop, action);
+        self.redraw_later();
     }
 
     fn update_title(&self) {
@@ -114,8 +329,10 @@ impl App {
             && let Some((w, h)) = self.logical_window_size()
             && w >= 320
             && h >= 200
+            && let Some(session) = &self.session
         {
-            self.session.resize(w, h);
+            tracing::debug!(w, h, "asking the guest for the window size");
+            session.resize(w, h);
         }
     }
 
@@ -143,7 +360,16 @@ impl App {
                 self.viewport = Viewport::fit(area.width, area.height, width, height);
                 render::blit(&pixmap, area, &mut buffer, width, &self.viewport);
             }
-            None => buffer.fill(0x0020_2020),
+            None => {
+                let scale = window.scale_factor() as f32;
+                let text = self.text.get_or_insert_with(Text::new);
+                let mut canvas = Canvas::new(&mut buffer, width, height);
+                match self.prompt.as_mut() {
+                    Some(prompt) => prompt.draw(&mut canvas, text, scale),
+                    None if self.session.is_none() => ui::draw_status(&mut canvas, text, scale, &self.status),
+                    None => canvas.fill(ui::BACKGROUND),
+                }
+            }
         }
         // In server mouse mode the local pointer is hidden; draw the guest's.
         if self.grabbed
@@ -157,38 +383,76 @@ impl App {
         }
     }
 
-    /// Changes the visible guest area. Unless the guest follows the window,
-    /// the window follows the guest.
+    /// Changes the visible guest area.
+    ///
+    /// During startup the window takes the guest's size. Afterwards it does so
+    /// only when the guest decides its resolution itself (no agent, or
+    /// resizing disabled); otherwise the guest follows the window.
     fn set_area(&mut self, area: Area) {
         if area == self.area {
             return;
         }
         self.area = area;
         let Some(win) = self.window.clone() else { return };
-        // The window takes the guest's size when the session starts, and
-        // whenever the guest (not the window) decides the resolution.
-        if !self.window_sized || !self.guest_follows_window() {
-            let size = LogicalSize::new(f64::from(area.width), f64::from(area.height));
-            let physical = size.to_physical(win.scale_factor());
-            if win.inner_size() != physical {
-                self.pending_window_size = Some(physical);
-                if let Some(applied) = win.request_inner_size(size) {
-                    self.window_resized(applied);
-                }
-            }
-            self.window_sized = true;
+        if self.startup || !self.guest_follows_window() {
+            self.fit_window_to(area, &win);
+        }
+        if self.startup {
+            self.schedule_settle();
         }
         win.request_redraw();
     }
 
-    /// Handles a window size change: ours (requested in `set_area`) or the user's.
+    /// Asks the window manager for a window exactly the size of `area`.
+    fn fit_window_to(&mut self, area: Area, win: &Window) {
+        let size = LogicalSize::new(f64::from(area.width), f64::from(area.height));
+        let physical: PhysicalSize<u32> = size.to_physical(win.scale_factor());
+        if win.inner_size() != physical {
+            self.pending_window_size = Some(physical);
+            if let Some(applied) = win.request_inner_size(size) {
+                self.window_resized(applied);
+            }
+        }
+    }
+
+    /// (Re)starts the startup settle timer.
+    fn schedule_settle(&mut self) {
+        self.settle_generation += 1;
+        let generation = self.settle_generation;
+        let proxy = self.connector.proxy.clone();
+        self.connector.runtime.spawn(async move {
+            tokio::time::sleep(SETTLE_DELAY).await;
+            let _ = proxy.send_event(AppEvent::Settle(generation));
+        });
+    }
+
+    /// Ends startup once the guest display and the window stopped changing.
+    ///
+    /// The window may not have the exact size we asked for (the screen can be
+    /// smaller than the guest), and the server may not have told us the real
+    /// monitor area. Sending the window's actual size to the guest makes both
+    /// sides agree, exactly as a manual resize would.
+    fn settle(&mut self, generation: u64) {
+        if !self.startup || generation != self.settle_generation || self.guest.is_none() {
+            return;
+        }
+        self.startup = false;
+        self.pending_window_size = None;
+        self.request_guest_resize();
+    }
+
+    /// Handles a window size change: ours (from `fit_window_to`) or the user's.
     fn window_resized(&mut self, size: PhysicalSize<u32>) {
         if self.pending_window_size.take_if(|p| *p == size).is_some() {
             return;
         }
-        if self.window_sized {
-            self.request_guest_resize();
+        if self.startup {
+            if self.guest.is_some() {
+                self.schedule_settle();
+            }
+            return;
         }
+        self.request_guest_resize();
     }
 
     // ----- pointer -------------------------------------------------------
@@ -238,7 +502,9 @@ impl App {
         } else {
             self.buttons &= !button.mask();
         }
-        self.session.mouse_button(button, pressed, self.buttons);
+        if let Some(session) = &self.session {
+            session.mouse_button(button, pressed, self.buttons);
+        }
     }
 
     fn wheel(&mut self, delta: MouseScrollDelta) {
@@ -253,9 +519,10 @@ impl App {
             }
         };
         let button = if steps > 0.0 { MouseButton::Up } else { MouseButton::Down };
+        let Some(session) = &self.session else { return };
         for _ in 0..(steps.abs() as u32).min(10) {
-            self.session.mouse_button(button, true, self.buttons | button.mask());
-            self.session.mouse_button(button, false, self.buttons);
+            session.mouse_button(button, true, self.buttons | button.mask());
+            session.mouse_button(button, false, self.buttons);
         }
     }
 
@@ -280,32 +547,38 @@ impl App {
             }
         }
         let Some(scancode) = keymap::scancode(code) else { return };
+        let Some(session) = self.session.clone() else { return };
         let pressed = state == ElementState::Pressed;
         if pressed {
             self.pressed_keys.insert(scancode);
         } else if !self.pressed_keys.remove(&scancode) {
             return; // release of a key pressed before we had focus
         }
-        self.session.key(scancode, pressed);
+        session.key(scancode, pressed);
     }
 
     /// Releases every key held in the guest (e.g. when focus is lost).
     fn release_all_keys(&mut self) {
-        for sc in self.pressed_keys.drain() {
-            self.session.key(sc, false);
+        let keys: Vec<u16> = self.pressed_keys.drain().collect();
+        if let Some(session) = &self.session {
+            for sc in keys {
+                session.key(sc, false);
+            }
         }
     }
 
     // ----- clipboard -----------------------------------------------------
 
     fn offer_local_clipboard(&mut self) {
-        if !self.agent_connected {
+        if !self.agent_connected || self.session.is_none() {
             return;
         }
         let Some(text) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) else { return };
         if self.clipboard_last.as_deref() != Some(&text) {
             self.clipboard_last = Some(text.clone());
-            self.session.clipboard_offer(text);
+            if let Some(session) = &self.session {
+                session.clipboard_offer(text);
+            }
         }
     }
 
@@ -340,7 +613,7 @@ impl App {
     }
 }
 
-impl ApplicationHandler<SessionEvent> for App {
+impl ApplicationHandler<AppEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -365,18 +638,77 @@ impl ApplicationHandler<SessionEvent> for App {
             }
         }
         self.window = Some(window);
+        self.start();
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: SessionEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
-            SessionEvent::Connected { .. } => info!("connected"),
+            AppEvent::Connected(result) => self.connected(event_loop, result),
+            AppEvent::Password(reply) => self.password_entered(event_loop, reply),
+            AppEvent::Settle(generation) => self.settle(generation),
+            AppEvent::Session(event) => self.session_event(event_loop, event),
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // Before the session exists only the password dialog takes input.
+        if self.session.is_none() {
+            match event {
+                WindowEvent::CloseRequested => event_loop.exit(),
+                WindowEvent::RedrawRequested => self.redraw(),
+                WindowEvent::Resized(_) => self.redraw_later(),
+                WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+                WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => self.prompt_key(event_loop, &event),
+                WindowEvent::CursorMoved { position, .. } => self.pointer = (position.x, position.y),
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: winit::event::MouseButton::Left,
+                    ..
+                } => {
+                    let (x, y) = self.pointer;
+                    if let Some(prompt) = self.prompt.as_mut() {
+                        let action = prompt.click(x as f32, y as f32);
+                        self.prompt_action(event_loop, action);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        self.session_window_event(event_loop, event);
+    }
+
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && self.grabbed
+            && self.mouse_mode == MouseMode::Server
+            && let Some(session) = &self.session
+        {
+            session.mouse_motion(dx.round() as i32, dy.round() as i32, self.buttons);
+        }
+    }
+}
+
+impl App {
+    fn session_event(&mut self, event_loop: &ActiveEventLoop, event: SessionEvent) {
+        match event {
+            SessionEvent::Connected { .. } => {}
             SessionEvent::PrimarySurface { display: 0, surface } => {
                 let (w, h) = {
                     let p = surface.lock().expect("surface lock");
                     (p.width, p.height)
                 };
                 self.guest = Some(surface);
-                self.set_area(Area::whole(w, h));
+                // The real monitor area follows in a `DisplayArea` event. When
+                // the guest follows the window, the monitor is (almost
+                // certainly) window-sized, which avoids a flash of the padding.
+                let area = match self.logical_window_size() {
+                    Some((ww, wh)) if !self.startup && self.guest_follows_window() => {
+                        Area { x: 0, y: 0, width: ww.min(w), height: wh.min(h) }
+                    }
+                    _ => Area::whole(w, h),
+                };
+                self.set_area(area);
             }
             SessionEvent::DisplayArea { display: 0, rect } => {
                 let area = Area {
@@ -421,6 +753,10 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.agent_connected = connected;
                 if connected {
                     self.offer_local_clipboard();
+                    // An agent arriving after startup gets the window size now.
+                    if !self.startup {
+                        self.request_guest_resize();
+                    }
                 }
             }
             SessionEvent::ClipboardText(text) => self.set_local_clipboard(text),
@@ -430,16 +766,18 @@ impl ApplicationHandler<SessionEvent> for App {
                 } else {
                     info!("disconnected");
                 }
-                self.exit_error = error;
+                self.exit_error = error.map(|e| format!("disconnected: {e}"));
                 event_loop.exit();
             }
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn session_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
-                self.session.disconnect();
+                if let Some(session) = &self.session {
+                    session.disconnect();
+                }
                 event_loop.exit();
             }
             WindowEvent::RedrawRequested => self.redraw(),
@@ -461,23 +799,17 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if self.mouse_mode == MouseMode::Client && self.guest.is_some() {
+                if self.mouse_mode == MouseMode::Client
+                    && self.guest.is_some()
+                    && let Some(session) = &self.session
+                {
                     let (x, y) = self.viewport.to_guest(position.x, position.y, self.area);
-                    self.session.mouse_position(0, x, y, self.buttons);
+                    session.mouse_position(0, x, y, self.buttons);
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => self.mouse_button(button, state),
             WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
             _ => {}
-        }
-    }
-
-    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
-        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
-            && self.grabbed
-            && self.mouse_mode == MouseMode::Server
-        {
-            self.session.mouse_motion(dx.round() as i32, dy.round() as i32, self.buttons);
         }
     }
 }

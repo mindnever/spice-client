@@ -10,7 +10,9 @@ cargo run --release -p spice-viewer -- connection.vv            # virt-manager /
 echo secret | cargo run --release -p spice-viewer -- spice://host:5900 --password-stdin
 ```
 
-The password can also come from `SPICE_PASSWORD`. For TLS, `--host-subject "C=..,O=..,CN=.."` checks the
+The password can also come from `SPICE_PASSWORD`. When none is given, the viewer tries a password saved in the
+system keychain, then no password. If the server refuses, a password dialog opens. Tick "Remember password"
+to save it in the macOS Keychain, Windows Credential Manager or Secret Service under `spice-viewer` / `host:port`. For TLS, `--host-subject "C=..,O=..,CN=.."` checks the
 certificate subject instead of the host name, and `--insecure` turns verification off.
 
 **Keys:** Ctrl+Alt releases the pointer grab (server mouse mode) and Ctrl+Alt+F toggles full screen.

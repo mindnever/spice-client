@@ -21,4 +21,11 @@ pub enum Error {
     Closed,
 }
 
+impl Error {
+    /// True when the server rejected the password (or requires one).
+    pub fn is_auth_failure(&self) -> bool {
+        matches!(self, Error::Link { error: LinkError::PermissionDenied, .. })
+    }
+}
+
 pub type Result<T, E = Error> = std::result::Result<T, E>;
