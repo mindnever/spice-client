@@ -15,6 +15,7 @@ tokio.workspace = true
 winit.workspace = true
 softbuffer.workspace = true
 arboard.workspace = true
+png.workspace = true
 clap.workspace = true
 keyring.workspace = true
 fontdue.workspace = true

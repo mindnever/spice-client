@@ -162,7 +162,10 @@ impl Display {
                 self.streams.remove(&id);
             }
             ServerMsg::StreamDestroyAll => self.streams.clear(),
-            ServerMsg::MonitorsConfig { heads, .. } => self.monitors_config(&heads),
+            ServerMsg::MonitorsConfig { heads, max_allowed } => {
+                debug!(max_allowed, heads = heads.len(), "monitors config");
+                self.monitors_config(&heads);
+            }
             ServerMsg::Mode => {}
             ServerMsg::Other(ty) => debug!(ty, "ignoring display message"),
         }

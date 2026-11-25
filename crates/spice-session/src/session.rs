@@ -12,7 +12,7 @@ use crate::inputs::{InputCommand, LockKeys};
 use crate::link::LinkParams;
 use crate::main_channel::{self, MainCommand};
 use crate::transport::Connector;
-use crate::{Config, EventSink, Result};
+use crate::{ClipboardContent, Config, EventSink, Result};
 
 /// State shared by all channel tasks of a session.
 pub(crate) struct Shared {
@@ -110,9 +110,12 @@ impl SessionHandle {
         let _ = self.main.send(MainCommand::Resize { width, height });
     }
 
-    /// Makes `text` available as the guest's clipboard content.
-    pub fn clipboard_offer(&self, text: String) {
-        let _ = self.main.send(MainCommand::ClipboardOffer(text));
+    /// Makes `content` the guest's clipboard content (the guest fetches the
+    /// format it wants when something is pasted).
+    pub fn clipboard_offer(&self, content: ClipboardContent) {
+        if !content.is_empty() {
+            let _ = self.main.send(MainCommand::ClipboardOffer(content));
+        }
     }
 
     /// Ends the session.

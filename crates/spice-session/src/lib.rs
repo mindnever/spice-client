@@ -25,7 +25,7 @@ mod transport;
 
 pub use config::{Config, TlsOptions};
 pub use error::{Error, Result};
-pub use events::{CursorShape, EventSink, MouseMode, SessionEvent, SharedSurface};
+pub use events::{ClipboardContent, CursorShape, EventSink, MouseMode, SessionEvent, SharedSurface};
 pub use inputs::LockKeys;
 pub use session::{Session, SessionHandle};
 pub use spice_codecs::{PixelFormat, Pixmap};

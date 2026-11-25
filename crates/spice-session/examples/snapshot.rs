@@ -52,6 +52,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 invalidations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             SessionEvent::Cursor(Some(c)) => println!("event: cursor {}x{}", c.width, c.height),
+            SessionEvent::Clipboard(c) => {
+                println!("event: clipboard text={:?} png={:?} bytes", c.text, c.png.as_ref().map(Vec::len));
+            }
             other => println!("event: {other:?}"),
         })
     };
@@ -64,10 +67,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         handle.resize(w.parse()?, h.parse()?);
         tokio::time::sleep(Duration::from_secs(seconds)).await;
     }
-    // Offer text to the guest clipboard (SPICE_CLIPBOARD).
-    if let Ok(text) = std::env::var("SPICE_CLIPBOARD") {
-        println!("request: offer clipboard text {text:?}");
-        handle.clipboard_offer(text);
+    // Offer text (SPICE_CLIPBOARD) and/or a PNG file (SPICE_CLIPBOARD_PNG) to the guest.
+    let offer = spice_session::ClipboardContent {
+        text: std::env::var("SPICE_CLIPBOARD").ok(),
+        png: std::env::var_os("SPICE_CLIPBOARD_PNG").map(std::fs::read).transpose()?,
+    };
+    if !offer.is_empty() {
+        println!("request: offer clipboard text={:?} png={:?} bytes", offer.text, offer.png.as_ref().map(Vec::len));
+        handle.clipboard_offer(offer);
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     // Type SPICE_TYPE: text, "\n" for Enter, "{ctrl+shift+v}"-style chords.

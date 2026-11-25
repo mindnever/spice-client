@@ -9,6 +9,8 @@ use spice_proto::caps::Caps;
 use spice_proto::msg::main::ClientMsg;
 use tracing::{debug, warn};
 
+use crate::ClipboardContent;
+
 /// How many agent messages we allow the server to send us without a token
 /// refill (spice-gtk grants an effectively unlimited amount too).
 pub(crate) const CLIENT_TOKENS: u32 = u32::MAX;
@@ -16,7 +18,7 @@ pub(crate) const CLIENT_TOKENS: u32 = u32::MAX;
 /// What the agent wants the rest of the session to know.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AgentOutput {
-    ClipboardText(String),
+    Clipboard(ClipboardContent),
 }
 
 #[derive(Debug)]
@@ -29,8 +31,10 @@ pub(crate) struct Agent {
     reassembler: Reassembler,
     /// Capabilities announced by the guest agent.
     guest_caps: Option<Caps>,
-    /// Text we offered to the guest (answered on CLIPBOARD_REQUEST).
-    offered_text: Option<String>,
+    /// What we offered to the guest (answered on CLIPBOARD_REQUEST).
+    offered: Option<ClipboardContent>,
+    /// Largest clipboard payload the guest accepts (`MAX_CLIPBOARD`).
+    guest_max_clipboard: Option<usize>,
     /// Requested guest display size, sent once the agent can take it.
     pending_resize: Option<(u32, u32)>,
 }
@@ -43,7 +47,8 @@ impl Agent {
             outbox: VecDeque::new(),
             reassembler: Reassembler::new(),
             guest_caps: None,
-            offered_text: None,
+            offered: None,
+            guest_max_clipboard: None,
             pending_resize: None,
         }
     }
@@ -133,30 +138,57 @@ impl Agent {
                 }
             }
             AgentMessage::ClipboardGrab { selection: sel, types } => {
-                if sel == selection::CLIPBOARD && types.contains(&clipboard_type::UTF8_TEXT) {
-                    self.offered_text = None;
-                    let request =
-                        AgentMessage::ClipboardRequest { selection: sel, data_type: clipboard_type::UTF8_TEXT };
-                    self.queue(&request);
+                if sel != selection::CLIPBOARD {
+                    return; // the primary selection has no equivalent on the client
+                }
+                self.offered = None;
+                // Prefer text: rich content usually offers it alongside images.
+                let wanted =
+                    [clipboard_type::UTF8_TEXT, clipboard_type::IMAGE_PNG].into_iter().find(|t| types.contains(t));
+                if let Some(data_type) = wanted {
+                    self.queue(&AgentMessage::ClipboardRequest { selection: sel, data_type });
                 }
             }
             AgentMessage::Clipboard { selection: sel, data_type, data } => {
-                if sel == selection::CLIPBOARD && data_type == clipboard_type::UTF8_TEXT {
-                    let text = String::from_utf8_lossy(&data);
-                    let text = text.trim_end_matches('\0');
-                    let text = if self.has(cap::GUEST_LINEEND_CRLF) { text.replace("\r\n", "\n") } else { text.into() };
-                    outputs.push(AgentOutput::ClipboardText(text));
+                if sel != selection::CLIPBOARD || data.is_empty() {
+                    return;
                 }
+                let content = match data_type {
+                    clipboard_type::UTF8_TEXT => {
+                        let text = String::from_utf8_lossy(&data);
+                        let text = text.trim_end_matches('\0');
+                        let text =
+                            if self.has(cap::GUEST_LINEEND_CRLF) { text.replace("\r\n", "\n") } else { text.into() };
+                        ClipboardContent { text: Some(text), png: None }
+                    }
+                    clipboard_type::IMAGE_PNG => ClipboardContent { text: None, png: Some(data) },
+                    other => {
+                        debug!(data_type = other, "ignoring clipboard data of unsupported type");
+                        return;
+                    }
+                };
+                outputs.push(AgentOutput::Clipboard(content));
             }
             AgentMessage::ClipboardRequest { selection: sel, data_type } => {
-                let data = match (&self.offered_text, data_type) {
-                    (Some(text), clipboard_type::UTF8_TEXT) if sel == selection::CLIPBOARD => {
-                        if self.has(cap::GUEST_LINEEND_CRLF) { text.replace('\n', "\r\n") } else { text.clone() }
+                let offered = self.offered.as_ref().filter(|_| sel == selection::CLIPBOARD);
+                let mut data = match (offered, data_type) {
+                    (Some(ClipboardContent { text: Some(text), .. }), clipboard_type::UTF8_TEXT) => {
+                        let text =
+                            if self.has(cap::GUEST_LINEEND_CRLF) { text.replace('\n', "\r\n") } else { text.clone() };
+                        text.into_bytes()
                     }
-                    _ => String::new(),
+                    (Some(ClipboardContent { png: Some(png), .. }), clipboard_type::IMAGE_PNG) => png.clone(),
+                    _ => Vec::new(),
                 };
-                let reply = AgentMessage::Clipboard { selection: sel, data_type, data: data.into_bytes() };
-                self.queue(&reply);
+                if self.guest_max_clipboard.is_some_and(|max| data.len() > max) {
+                    warn!(len = data.len(), "clipboard content exceeds the guest's limit; not sent");
+                    data.clear();
+                }
+                self.queue(&AgentMessage::Clipboard { selection: sel, data_type, data });
+            }
+            AgentMessage::MaxClipboard(max) => {
+                // Negative means "no limit".
+                self.guest_max_clipboard = usize::try_from(max).ok();
             }
             AgentMessage::ClipboardRelease { .. } => {}
             AgentMessage::Reply { msg_type, error } => {
@@ -168,15 +200,21 @@ impl Agent {
         }
     }
 
-    /// Offers local clipboard text to the guest.
-    pub(crate) fn offer_clipboard(&mut self, text: String) -> Vec<ClientMsg> {
-        if !self.connected || !self.has(cap::CLIPBOARD_BY_DEMAND) {
+    /// Announces local clipboard content to the guest; the data itself is
+    /// sent when the guest requests a format.
+    pub(crate) fn offer_clipboard(&mut self, content: ClipboardContent) -> Vec<ClientMsg> {
+        if !self.connected || !self.has(cap::CLIPBOARD_BY_DEMAND) || content.is_empty() {
             return Vec::new();
         }
-        self.offered_text = Some(text);
-        let grab =
-            AgentMessage::ClipboardGrab { selection: selection::CLIPBOARD, types: vec![clipboard_type::UTF8_TEXT] };
-        self.queue(&grab);
+        let mut types = Vec::new();
+        if content.text.is_some() {
+            types.push(clipboard_type::UTF8_TEXT);
+        }
+        if content.png.is_some() {
+            types.push(clipboard_type::IMAGE_PNG);
+        }
+        self.offered = Some(content);
+        self.queue(&AgentMessage::ClipboardGrab { selection: selection::CLIPBOARD, types });
         self.flush()
     }
 
@@ -268,14 +306,65 @@ mod tests {
         assert!(matches!(agent_data(&out[0]), AgentMessage::ClipboardRequest { data_type: 1, .. }));
         let data = AgentMessage::Clipboard { selection: 0, data_type: 1, data: b"a\r\nb".to_vec() };
         let (_, outputs) = a.on_data(&data.encode(enc));
-        assert_eq!(outputs, vec![AgentOutput::ClipboardText("a\nb".into())]);
+        let text = ClipboardContent { text: Some("a\nb".into()), png: None };
+        assert_eq!(outputs, vec![AgentOutput::Clipboard(text)]);
 
         // local -> guest: offer, then answer the request with CRLF line ends
-        let out = a.offer_clipboard("x\ny".into());
+        let out = a.offer_clipboard(ClipboardContent { text: Some("x\ny".into()), png: None });
         assert!(matches!(agent_data(&out[0]), AgentMessage::ClipboardGrab { .. }));
         let req = AgentMessage::ClipboardRequest { selection: 0, data_type: 1 };
         let (out, _) = a.on_data(&req.encode(enc));
         let AgentMessage::Clipboard { data, .. } = agent_data(&out[0]) else { panic!() };
         assert_eq!(data, b"x\r\ny");
+    }
+
+    #[test]
+    fn images_both_ways() {
+        let mut a = Agent::new();
+        a.on_connected(100);
+        guest_caps(&mut a, &[cap::CLIPBOARD_BY_DEMAND, cap::CLIPBOARD_SELECTION]);
+        let enc = Encoding { selection: true };
+
+        // guest offers only an image: we ask for PNG and pass it on
+        let grab = AgentMessage::ClipboardGrab { selection: 0, types: vec![clipboard_type::IMAGE_PNG] };
+        let (out, _) = a.on_data(&grab.encode(enc));
+        assert!(matches!(agent_data(&out[0]), AgentMessage::ClipboardRequest { data_type: 2, .. }));
+        let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
+        let data = AgentMessage::Clipboard { selection: 0, data_type: 2, data: png.clone() };
+        let (_, outputs) = a.on_data(&data.encode(enc));
+        assert_eq!(outputs, vec![AgentOutput::Clipboard(ClipboardContent { text: None, png: Some(png.clone()) })]);
+
+        // guest offers text and image: text wins
+        let grab = AgentMessage::ClipboardGrab { selection: 0, types: vec![2, 1] };
+        let (out, _) = a.on_data(&grab.encode(enc));
+        assert!(matches!(agent_data(&out[0]), AgentMessage::ClipboardRequest { data_type: 1, .. }));
+
+        // we offer both; the guest picks the image
+        let both = ClipboardContent { text: Some("t".into()), png: Some(png.clone()) };
+        let out = a.offer_clipboard(both);
+        let AgentMessage::ClipboardGrab { types, .. } = agent_data(&out[0]) else { panic!() };
+        assert_eq!(types, vec![1, 2]);
+        let req = AgentMessage::ClipboardRequest { selection: 0, data_type: 2 };
+        let (out, _) = a.on_data(&req.encode(enc));
+        let AgentMessage::Clipboard { data_type: 2, data, .. } = agent_data(&out[0]) else { panic!() };
+        assert_eq!(data, png);
+    }
+
+    #[test]
+    fn respects_guest_clipboard_limit() {
+        let mut a = Agent::new();
+        a.on_connected(100);
+        guest_caps(&mut a, &[cap::CLIPBOARD_BY_DEMAND]);
+        a.on_data(&AgentMessage::MaxClipboard(3).encode(Encoding::default()));
+        a.offer_clipboard(ClipboardContent { text: Some("too long".into()), png: None });
+        let req = AgentMessage::ClipboardRequest { selection: 0, data_type: 1 };
+        let (out, _) = a.on_data(&req.encode(Encoding::default()));
+        let ClientMsg::AgentData(bytes) = &out[0] else { panic!() };
+        let (_, payload) = Reassembler::new().push(bytes).unwrap().remove(0);
+        let AgentMessage::Clipboard { data, .. } = AgentMessage::decode(4, &payload, Encoding::default()).unwrap()
+        else {
+            panic!()
+        };
+        assert!(data.is_empty());
     }
 }

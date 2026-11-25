@@ -16,7 +16,7 @@ use crate::agent::{Agent, AgentOutput};
 use crate::channel::{self, Sender};
 use crate::link::LinkedChannel;
 use crate::session::{Shared, shutdown_signal};
-use crate::{Error, MouseMode, Result, SessionEvent, cursor, display, inputs};
+use crate::{ClipboardContent, Error, MouseMode, Result, SessionEvent, cursor, display, inputs};
 
 /// Window resizes are coalesced for this long before reconfiguring the guest.
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -24,7 +24,7 @@ const RESIZE_DEBOUNCE: Duration = Duration::from_millis(300);
 #[derive(Debug)]
 pub(crate) enum MainCommand {
     Resize { width: u32, height: u32 },
-    ClipboardOffer(String),
+    ClipboardOffer(ClipboardContent),
     Disconnect,
 }
 
@@ -142,7 +142,7 @@ impl MainChannel {
                 self.send_all(out);
                 for o in outputs {
                     match o {
-                        AgentOutput::ClipboardText(text) => self.shared.emit(SessionEvent::ClipboardText(text)),
+                        AgentOutput::Clipboard(content) => self.shared.emit(SessionEvent::Clipboard(content)),
                     }
                 }
             }

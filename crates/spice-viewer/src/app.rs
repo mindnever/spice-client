@@ -16,6 +16,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorGrabMode, CustomCursor, Fullscreen, Window, WindowId};
 
+use crate::clipboard::ClipboardSync;
 use crate::render::{self, Area, Viewport};
 use crate::ui::{self, Canvas, PasswordReply, Prompt, PromptAction, Text};
 use crate::{keychain, keymap, locks};
@@ -118,8 +119,9 @@ pub struct App {
     /// Size we asked the window manager for; the matching `Resized` event is
     /// ours, not the user's, and must not be sent back to the guest.
     pending_window_size: Option<PhysicalSize<u32>>,
+    /// Used synchronously only for pasting into the drawn password dialog.
     clipboard: Option<arboard::Clipboard>,
-    clipboard_last: Option<String>,
+    clipboard_sync: ClipboardSync,
 
     exit_error: Option<String>,
 }
@@ -127,6 +129,7 @@ pub struct App {
 impl App {
     pub fn new(connector: Connector, resize_guest: bool) -> Self {
         let clipboard = arboard::Clipboard::new().map_err(|e| warn!("clipboard unavailable: {e}")).ok();
+        let clipboard_sync = ClipboardSync::new(connector.runtime.clone());
         let config = &connector.config;
         let title = config.title.clone().unwrap_or_else(|| format!("{} - SPICE", config.host));
         let account = keychain::account(config);
@@ -160,7 +163,7 @@ impl App {
             settle_generation: 0,
             pending_window_size: None,
             clipboard,
-            clipboard_last: None,
+            clipboard_sync,
             exit_error: None,
         }
     }
@@ -583,26 +586,13 @@ impl App {
 
     // ----- clipboard -----------------------------------------------------
 
-    fn offer_local_clipboard(&mut self) {
-        if !self.agent_connected || self.session.is_none() {
-            return;
-        }
-        let Some(text) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) else { return };
-        if self.clipboard_last.as_deref() != Some(&text) {
-            self.clipboard_last = Some(text.clone());
-            if let Some(session) = &self.session {
-                session.clipboard_offer(text);
-            }
-        }
-    }
-
-    fn set_local_clipboard(&mut self, text: String) {
-        if let Some(c) = self.clipboard.as_mut()
-            && let Err(e) = c.set_text(text.clone())
+    /// Offers the local clipboard (text and/or image) to the guest if it changed.
+    fn offer_local_clipboard(&self) {
+        if self.agent_connected
+            && let Some(session) = &self.session
         {
-            warn!("setting clipboard: {e}");
+            self.clipboard_sync.offer_local(session.clone());
         }
-        self.clipboard_last = Some(text);
     }
 
     // ----- cursor shape --------------------------------------------------
@@ -773,7 +763,7 @@ impl App {
                     }
                 }
             }
-            SessionEvent::ClipboardText(text) => self.set_local_clipboard(text),
+            SessionEvent::Clipboard(content) => self.clipboard_sync.set_local(content),
             SessionEvent::Disconnected(error) => {
                 if let Some(e) = &error {
                     warn!("disconnected: {e}");

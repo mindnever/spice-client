@@ -31,6 +31,20 @@ pub struct CursorShape {
     pub rgba: Vec<u8>,
 }
 
+/// Clipboard data exchanged with the guest: text, a PNG image, or both.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClipboardContent {
+    pub text: Option<String>,
+    /// A complete PNG file.
+    pub png: Option<Vec<u8>>,
+}
+
+impl ClipboardContent {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none() && self.png.is_none()
+    }
+}
+
 /// Notifications from the session to the UI.
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
@@ -70,8 +84,8 @@ pub enum SessionEvent {
     },
     /// The guest agent (vdagent) connected or disconnected.
     AgentConnected(bool),
-    /// The guest copied text to its clipboard.
-    ClipboardText(String),
+    /// The guest copied something to its clipboard.
+    Clipboard(ClipboardContent),
     /// The session ended; `None` for a clean disconnect.
     Disconnected(Option<String>),
 }

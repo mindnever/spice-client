@@ -1,6 +1,7 @@
 //! `spice-viewer`: a native SPICE remote desktop client.
 
 mod app;
+mod clipboard;
 mod keychain;
 mod keymap;
 mod locks;
