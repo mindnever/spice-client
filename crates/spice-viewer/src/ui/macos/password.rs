@@ -1,4 +1,4 @@
-//! Native macOS password dialog: an `NSAlert` sheet on the viewer window with
+//! Password dialog: an `NSAlert` sheet on the viewer window with
 //! a secure text field and a "Remember password" checkbox.
 
 use std::cell::Cell;
@@ -10,19 +10,18 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSButton, NSButtonType, NSControlStateValueOff,
     NSControlStateValueOn, NSModalResponse, NSResponder, NSSecureTextField, NSView,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::NSString;
 
-use super::PasswordReply;
+use super::{ns_window, rect};
+use crate::ui::PasswordReply;
 
 const WIDTH: f64 = 280.0;
 
-fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
-    NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
-}
-
-/// Shows the dialog and returns immediately; `done` is called on the main
-/// thread with the user's answer (`None` if cancelled).
+/// Shows the dialog as a sheet on the viewer window `window` (a winit window
+/// id) and returns immediately; `done` is called on the main thread with the
+/// user's answer (`None` if cancelled).
 pub fn ask_password(
+    window: u64,
     server: &str,
     error: Option<&str>,
     remember: bool,
@@ -73,7 +72,7 @@ pub fn ask_password(
     let app = NSApplication::sharedApplication(mtm);
     #[allow(deprecated)] // `activate()` needs macOS 14; this works everywhere.
     app.activateIgnoringOtherApps(true);
-    match app.keyWindow().or_else(|| app.mainWindow()) {
+    match ns_window(mtm, window).or_else(|| app.keyWindow()) {
         Some(window) => {
             let handler = RcBlock::new(finish);
             alert.beginSheetModalForWindow_completionHandler(&window, Some(&handler));

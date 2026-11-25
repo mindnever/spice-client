@@ -7,7 +7,7 @@ mod prompt;
 
 pub use canvas::{Canvas, Text};
 #[cfg(target_os = "macos")]
-pub use macos::ask_password;
+pub use macos::{Manager, ask_password};
 pub use prompt::{Prompt, PromptAction};
 
 /// The user's answer to a password request.

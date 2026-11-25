@@ -1,14 +1,17 @@
 //! `spice-viewer`: a native SPICE remote desktop client.
 
 mod app;
+mod bookmarks;
 mod clipboard;
 mod keychain;
 mod keymap;
 mod locks;
 mod render;
 mod ui;
+mod viewer;
 
 use anyhow::{Context, Result, bail};
+use bookmarks::Connection;
 use clap::Parser;
 use spice_session::Config;
 use std::io::BufRead;
@@ -19,6 +22,7 @@ use winit::event_loop::EventLoop;
 #[command(version, about = "Native SPICE remote desktop client")]
 struct Cli {
     /// `spice://host:port[?tls-port=N]`, `spice+tls://host:port` or a `.vv` connection file.
+    /// Without one, the connection manager opens (macOS).
     target: Option<String>,
     /// Server host (alternative to TARGET).
     #[arg(long, conflicts_with = "target")]
@@ -47,11 +51,13 @@ struct Cli {
     no_resize_guest: bool,
 }
 
-fn build_config(cli: &Cli) -> Result<Config> {
+/// The connection named on the command line, if any.
+fn build_connection(cli: &Cli) -> Result<Option<Connection>> {
     let mut config = match (&cli.target, &cli.host) {
         (Some(t), _) if t.contains("://") => Config::from_uri(t)?,
         (Some(t), _) => Config::from_vv_file(t.as_ref())?,
         (None, Some(host)) => Config { host: host.clone(), ..Default::default() },
+        (None, None) if cfg!(target_os = "macos") => return Ok(None),
         (None, None) => bail!("give a spice:// URI, a .vv file or --host"),
     };
     if cli.port.is_some() {
@@ -60,12 +66,9 @@ fn build_config(cli: &Cli) -> Result<Config> {
     if cli.tls_port.is_some() {
         config.tls_port = cli.tls_port;
     }
-    if config.port.is_none() && config.tls_port.is_none() {
-        config.port = Some(5900);
-    }
+    bookmarks::default_port(&mut config);
     if let Some(path) = &cli.ca_file {
-        let pem = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        config.tls.ca_pem = Some(pem);
+        config.tls.ca_pem = Some(bookmarks::read_ca(path)?);
     }
     if cli.host_subject.is_some() {
         config.tls.host_subject = cli.host_subject.clone();
@@ -78,7 +81,7 @@ fn build_config(cli: &Cli) -> Result<Config> {
     } else if let Ok(pw) = std::env::var("SPICE_PASSWORD") {
         config.password = Some(pw);
     }
-    Ok(config)
+    Ok(Some(Connection { config, resize_guest: !cli.no_resize_guest }))
 }
 
 fn main() -> Result<()> {
@@ -88,12 +91,16 @@ fn main() -> Result<()> {
         )
         .init();
     let cli = Cli::parse();
-    let config = build_config(&cli)?;
+    let initial = build_connection(&cli)?;
 
     let runtime = tokio::runtime::Runtime::new().context("starting runtime")?;
     let event_loop = EventLoop::<app::AppEvent>::with_user_event().build().context("creating event loop")?;
-    let connector = app::Connector { runtime: runtime.handle().clone(), proxy: event_loop.create_proxy(), config };
-    let mut app = app::App::new(connector, !cli.no_resize_guest);
+    let shared = viewer::Shared {
+        runtime: runtime.handle().clone(),
+        proxy: event_loop.create_proxy(),
+        clipboard_sync: clipboard::ClipboardSync::new(runtime.handle().clone()),
+    };
+    let mut app = app::App::new(shared, initial);
     event_loop.run_app(&mut app).context("event loop")?;
     runtime.shutdown_timeout(std::time::Duration::from_millis(500));
     match app.exit_error() {

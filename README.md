@@ -1,7 +1,8 @@
 # spice-client
 
 A native [SPICE](https://www.spice-space.org/) remote desktop client written in Rust:
-safe Rust throughout (`unsafe_code = "forbid"`), and the image codecs are pure-Rust ports.
+safe Rust throughout (`unsafe_code = "deny"`), and the image codecs are pure-Rust ports. The only exception is
+the Objective-C class behind the macOS connection manager (`crates/spice-viewer/src/ui/macos/manager.rs`).
 
 ```sh
 cargo run --release -p spice-viewer -- spice://host:5900
@@ -15,6 +16,12 @@ system keychain, then no password. If the server refuses, a password dialog open
 to save it in the macOS Keychain, Windows Credential Manager or Secret Service under `spice-viewer` / `host:port`. For TLS, `--host-subject "C=..,O=..,CN=.."` checks the
 certificate subject instead of the host name, and `--insecure` turns verification off.
 
+**Connection manager (macOS):** run `spice-viewer` without a target, or use **Connection → Connections…** (⌘O) /
+**Connect to Address…** (⌘K). It lists bookmarks (stored in `~/Library/Application Support/spice-viewer/bookmarks.toml`;
+passwords stay in the Keychain) and takes ad-hoc addresses (`host:port`, `spice://…` or a `.vv` path). **Open** /
+**Connect** replaces the session in the current viewer window; **Open in New Window** / **Connect in New Window** adds
+a window. Each window has its own session. The app quits when no viewer window and no manager window are left.
+
 **Keys:** Ctrl+Alt releases the pointer grab (server mouse mode) and Ctrl+Alt+F toggles full screen.
 
 ## Features
@@ -22,7 +29,7 @@ certificate subject instead of the host name, and `--insecure` turns verificatio
 | Area | Supported |
 |---|---|
 | Transport | TCP, TLS (rustls) with CA / host-name / host-subject verification, ticket auth (RSA-OAEP) |
-| Launch | `spice://` and `spice+tls://` URIs, `.vv` connection files |
+| Launch | `spice://` and `spice+tls://` URIs, `.vv` connection files, bookmarks and ad-hoc addresses (macOS manager), several windows |
 | Channels | main, display, inputs, cursor |
 | Images | QUIC, LZ, GLZ (shared dictionary), zlib-GLZ, LZ4, JPEG, JPEG+alpha, raw bitmaps, image and palette caches |
 | Drawing | fill (solid and pattern), copy, blend, opaque, transparent, alpha blend, copy-bits, blackness/whiteness/invert, 1-bit masks, clipping, 16/32-bit surfaces |
