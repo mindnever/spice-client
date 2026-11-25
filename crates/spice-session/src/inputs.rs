@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use spice_proto::consts::INPUT_MOTION_ACK_BUNCH;
-use spice_proto::msg::inputs::{ClientMsg, MouseButton, ServerMsg, key_code};
+use spice_proto::msg::inputs::{ClientMsg, MouseButton, ServerMsg, key_code, modifiers};
 use tracing::{debug, warn};
 
 use crate::channel::{self, Sender};
@@ -19,6 +19,62 @@ pub(crate) enum InputCommand {
     Position { display: u8, x: u32, y: u32, buttons: u16 },
     Motion { dx: i32, dy: i32, buttons: u16 },
     Button { button: MouseButton, pressed: bool, buttons: u16 },
+    SyncLocks(LockKeys),
+}
+
+/// Desired state of the keyboard lock keys; `None` leaves a key as it is
+/// in the guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LockKeys {
+    pub caps_lock: Option<bool>,
+    pub num_lock: Option<bool>,
+    pub scroll_lock: Option<bool>,
+}
+
+impl LockKeys {
+    /// The guest modifier mask with the requested keys applied.
+    fn apply_to(self, mut mask: u16) -> u16 {
+        for (wanted, bit) in [
+            (self.caps_lock, modifiers::CAPS_LOCK),
+            (self.num_lock, modifiers::NUM_LOCK),
+            (self.scroll_lock, modifiers::SCROLL_LOCK),
+        ] {
+            match wanted {
+                Some(true) => mask |= bit,
+                Some(false) => mask &= !bit,
+                None => {}
+            }
+        }
+        mask
+    }
+}
+
+/// Keeps the guest's lock keys in line with the client's. The guest's state
+/// is reported by the server (inputs `INIT` and `KEY_MODIFIERS`); a request
+/// made before that is kept until the state is known.
+#[derive(Debug, Default)]
+struct LockSync {
+    guest: Option<u16>,
+    wanted: Option<LockKeys>,
+}
+
+impl LockSync {
+    /// Records the guest's state; returns a `KEY_MODIFIERS` mask to send, if any.
+    fn guest_state(&mut self, mask: u16) -> Option<u16> {
+        self.guest = Some(mask);
+        self.apply()
+    }
+
+    fn request(&mut self, keys: LockKeys) -> Option<u16> {
+        self.wanted = Some(keys);
+        self.apply()
+    }
+
+    fn apply(&mut self) -> Option<u16> {
+        let guest = self.guest?;
+        let target = self.wanted.take()?.apply_to(guest);
+        (target != guest).then_some(target)
+    }
 }
 
 pub(crate) async fn run(shared: Arc<Shared>, linked: LinkedChannel) {
@@ -28,6 +84,7 @@ pub(crate) async fn run(shared: Arc<Shared>, linked: LinkedChannel) {
     };
     let (tx, mut rx) = channel::spawn(linked, shared.shutdown.clone());
     let mut motion = MotionControl::new(tx.clone());
+    let mut locks = LockSync::default();
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -36,6 +93,9 @@ pub(crate) async fn run(shared: Arc<Shared>, linked: LinkedChannel) {
                     Ok(ServerMsg::MouseMotionAck) => motion.ack(),
                     Ok(ServerMsg::Init { modifiers } | ServerMsg::KeyModifiers { modifiers }) => {
                         debug!(modifiers, "guest keyboard modifiers");
+                        if let Some(mask) = locks.guest_state(modifiers) {
+                            tx.send(&ClientMsg::KeyModifiers(mask));
+                        }
                     }
                     Ok(ServerMsg::Other(ty)) => debug!(ty, "ignoring inputs message"),
                     Err(e) => warn!("malformed inputs message: {e}"),
@@ -57,6 +117,12 @@ pub(crate) async fn run(shared: Arc<Shared>, linked: LinkedChannel) {
                         } else {
                             ClientMsg::MouseRelease { button, buttons }
                         });
+                    }
+                    InputCommand::SyncLocks(keys) => {
+                        if let Some(mask) = locks.request(keys) {
+                            debug!(mask, "syncing guest lock keys");
+                            tx.send(&ClientMsg::KeyModifiers(mask));
+                        }
                     }
                 }
             }
@@ -93,6 +159,7 @@ impl MotionControl {
 
     fn ack(&mut self) {
         self.in_flight = self.in_flight.saturating_sub(INPUT_MOTION_ACK_BUNCH);
+        tracing::trace!(in_flight = self.in_flight, "motion ack");
         self.flush_pending();
     }
 
@@ -106,5 +173,32 @@ impl MotionControl {
         };
         self.tx.send(&msg);
         self.in_flight += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CAPS: u16 = modifiers::CAPS_LOCK;
+    const NUM: u16 = modifiers::NUM_LOCK;
+
+    #[test]
+    fn request_waits_for_guest_state() {
+        let mut sync = LockSync::default();
+        assert_eq!(sync.request(LockKeys { caps_lock: Some(true), ..Default::default() }), None);
+        // guest reports caps off, num on: caps gets turned on, num untouched
+        assert_eq!(sync.guest_state(NUM), Some(NUM | CAPS));
+        // the server echoes the new state; nothing more to send
+        assert_eq!(sync.guest_state(NUM | CAPS), None);
+    }
+
+    #[test]
+    fn nothing_sent_when_already_in_sync() {
+        let mut sync = LockSync::default();
+        sync.guest_state(CAPS);
+        let keys = LockKeys { caps_lock: Some(true), num_lock: Some(false), scroll_lock: None };
+        assert_eq!(sync.request(keys), None);
+        assert_eq!(sync.request(LockKeys { num_lock: Some(true), ..keys }), Some(CAPS | NUM));
     }
 }

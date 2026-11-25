@@ -3,6 +3,7 @@
 mod app;
 mod keychain;
 mod keymap;
+mod locks;
 mod render;
 mod ui;
 

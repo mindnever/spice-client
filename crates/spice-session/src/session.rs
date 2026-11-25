@@ -8,7 +8,7 @@ use spice_proto::msg::inputs::MouseButton;
 use tokio::sync::{mpsc, watch};
 
 use crate::display::DisplayShared;
-use crate::inputs::InputCommand;
+use crate::inputs::{InputCommand, LockKeys};
 use crate::link::LinkParams;
 use crate::main_channel::{self, MainCommand};
 use crate::transport::Connector;
@@ -96,6 +96,13 @@ impl SessionHandle {
     /// Button press/release; `buttons` is the state mask *after* the change.
     pub fn mouse_button(&self, button: MouseButton, pressed: bool, buttons: u16) {
         let _ = self.inputs.send(InputCommand::Button { button, pressed, buttons });
+    }
+
+    /// Makes the guest's Caps/Num/Scroll Lock match the client's (`None`
+    /// leaves a key alone). Call on connect and whenever the window gains
+    /// focus, since lock keys may have been toggled in other applications.
+    pub fn sync_lock_keys(&self, keys: LockKeys) {
+        let _ = self.inputs.send(InputCommand::SyncLocks(keys));
     }
 
     /// Asks the guest (through its agent) to use this display resolution.

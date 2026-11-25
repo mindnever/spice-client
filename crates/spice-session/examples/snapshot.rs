@@ -64,21 +64,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         handle.resize(w.parse()?, h.parse()?);
         tokio::time::sleep(Duration::from_secs(seconds)).await;
     }
-    // Exercise the inputs channel: type SPICE_TYPE (if set), move the mouse.
-    if let Ok(text) = std::env::var("SPICE_TYPE") {
-        for c in text.replace("\\n", "\n").chars() {
-            let Some((code, shift)) = scancode(c) else { continue };
-            if shift {
-                handle.key(0x2a, true);
-            }
-            handle.key(code, true);
-            handle.key(code, false);
-            if shift {
-                handle.key(0x2a, false);
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
+    // Offer text to the guest clipboard (SPICE_CLIPBOARD).
+    if let Ok(text) = std::env::var("SPICE_CLIPBOARD") {
+        println!("request: offer clipboard text {text:?}");
+        handle.clipboard_offer(text);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // Type SPICE_TYPE: text, "\n" for Enter, "{ctrl+shift+v}"-style chords.
+    if let Ok(script) = std::env::var("SPICE_TYPE") {
+        type_script(&handle, &script.replace("\\n", "\n")).await;
         tokio::time::sleep(Duration::from_secs(seconds.min(20))).await;
+    }
+    // Relative motion (server mouse mode): SPICE_MOTION=<count>.
+    if let Ok(count) = std::env::var("SPICE_MOTION") {
+        for _ in 0..count.parse::<u32>()? {
+            handle.mouse_motion(3, 2, 0);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
     handle.mouse_position(0, 10, 10, 0);
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -102,17 +105,75 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// US-layout scancode (and whether Shift is needed) for a few ASCII characters.
+/// Types a script: plain text (US layout), with `{a+b+c}` chords such as
+/// `{ctrl+shift+v}` or `{enter}`, and `{wait}` for a 2-second pause.
+async fn type_script(handle: &spice_session::SessionHandle, script: &str) {
+    let mut rest = script;
+    while !rest.is_empty() {
+        if let Some(chord) = rest.strip_prefix('{').and_then(|r| r.split_once('}')) {
+            let (chord, after) = chord;
+            if chord == "wait" {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                rest = after;
+                continue;
+            }
+            let codes: Vec<u16> = chord.split('+').filter_map(named_key).collect();
+            for &c in &codes {
+                handle.key(c, true);
+            }
+            for &c in codes.iter().rev() {
+                handle.key(c, false);
+            }
+            rest = after;
+        } else {
+            let c = rest.chars().next().unwrap();
+            rest = &rest[c.len_utf8()..];
+            let Some((code, shift)) = scancode(c) else { continue };
+            if shift {
+                handle.key(0x2a, true);
+            }
+            handle.key(code, true);
+            handle.key(code, false);
+            if shift {
+                handle.key(0x2a, false);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+fn named_key(name: &str) -> Option<u16> {
+    Some(match name {
+        "ctrl" => 0x1d,
+        "shift" => 0x2a,
+        "alt" => 0x38,
+        "super" => 0x15b,
+        "enter" => 0x1c,
+        "esc" => 0x01,
+        "tab" => 0x0f,
+        "backspace" => 0x0e,
+        key => return scancode(key.chars().next()?).map(|(code, _)| code),
+    })
+}
+
+/// US-layout scancode (and whether Shift is needed) for printable ASCII.
 fn scancode(c: char) -> Option<(u16, bool)> {
-    const ROWS: [(&str, u16); 4] =
-        [("1234567890-=", 0x02), ("qwertyuiop[]", 0x10), ("asdfghjkl;'", 0x1e), ("zxcvbnm,./", 0x2c)];
+    const ROWS: [(&str, &str, u16); 4] = [
+        ("1234567890-=", "!@#$%^&*()_+", 0x02),
+        ("qwertyuiop[]", "QWERTYUIOP{}", 0x10),
+        ("asdfghjkl;'`", "ASDFGHJKL:\"~", 0x1e),
+        ("zxcvbnm,./", "ZXCVBNM<>?", 0x2c),
+    ];
     match c {
         ' ' => return Some((0x39, false)),
         '\n' => return Some((0x1c, false)),
+        '\\' => return Some((0x2b, false)),
         '|' => return Some((0x2b, true)),
         _ => {}
     }
-    let shift = c.is_ascii_uppercase();
-    let lower = c.to_ascii_lowercase();
-    ROWS.iter().find_map(|(row, base)| row.find(lower).map(|i| (base + i as u16, shift)))
+    ROWS.iter().find_map(|(plain, shifted, base)| {
+        // '`' sits at 0x29, right after the home row's quote (0x28).
+        let pos = |row: &str| row.chars().position(|r| r == c);
+        pos(plain).map(|i| (base + i as u16, false)).or_else(|| pos(shifted).map(|i| (base + i as u16, true)))
+    })
 }

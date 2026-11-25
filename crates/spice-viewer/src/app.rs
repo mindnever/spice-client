@@ -18,7 +18,7 @@ use winit::window::{CursorGrabMode, CustomCursor, Fullscreen, Window, WindowId};
 
 use crate::render::{self, Area, Viewport};
 use crate::ui::{self, Canvas, PasswordReply, Prompt, PromptAction, Text};
-use crate::{keychain, keymap};
+use crate::{keychain, keymap, locks};
 
 type Surface = softbuffer::Surface<Arc<Window>, Arc<Window>>;
 
@@ -232,6 +232,7 @@ impl App {
         match result {
             Ok(session) => {
                 info!("connected");
+                session.sync_lock_keys(locks::local());
                 self.session = Some(session);
                 self.prompt = None;
                 if let PasswordSource::Typed { password, remember } = &self.password_source {
@@ -546,8 +547,12 @@ impl App {
                 _ => {}
             }
         }
-        let Some(scancode) = keymap::scancode(code) else { return };
         let Some(session) = self.session.clone() else { return };
+        if code == KeyCode::CapsLock && locks::SYNC_CAPS_LOCK_BY_STATE {
+            session.sync_lock_keys(locks::local());
+            return;
+        }
+        let Some(scancode) = keymap::scancode(code) else { return };
         let pressed = state == ElementState::Pressed;
         if pressed {
             self.pressed_keys.insert(scancode);
@@ -787,7 +792,13 @@ impl App {
                     w.request_redraw();
                 }
             }
-            WindowEvent::Focused(true) => self.offer_local_clipboard(),
+            WindowEvent::Focused(true) => {
+                // Lock keys may have been toggled while another app had focus.
+                if let Some(session) = &self.session {
+                    session.sync_lock_keys(locks::local());
+                }
+                self.offer_local_clipboard();
+            }
             WindowEvent::Focused(false) => {
                 self.release_all_keys();
                 self.grab(false);

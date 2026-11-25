@@ -115,6 +115,12 @@ impl Agent {
     }
 
     fn handle(&mut self, msg: AgentMessage, outputs: &mut Vec<AgentOutput>) {
+        match &msg {
+            AgentMessage::Clipboard { selection, data_type, data } => {
+                debug!(selection, data_type, len = data.len(), "agent: clipboard data");
+            }
+            other => debug!(?other, "agent message"),
+        }
         match msg {
             AgentMessage::AnnounceCapabilities { request, caps } => {
                 debug!(?caps, "guest agent capabilities");
