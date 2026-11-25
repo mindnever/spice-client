@@ -347,6 +347,7 @@ impl App {
             warn!("resizing buffer: {e}");
             return;
         }
+        let t_start = std::time::Instant::now();
         let mut buffer = match surface.buffer_mut() {
             Ok(b) => b,
             Err(e) => {
@@ -379,9 +380,17 @@ impl App {
             let (gx, gy) = self.guest_cursor_pos;
             render::draw_cursor(&mut buffer, width, height, &self.viewport, self.area, shape, gx, gy);
         }
+        let t_drawn = std::time::Instant::now();
         if let Err(e) = buffer.present() {
             warn!("presenting frame: {e}");
         }
+        tracing::trace!(
+            draw_ms = (t_drawn - t_start).as_secs_f64() * 1e3,
+            present_ms = t_drawn.elapsed().as_secs_f64() * 1e3,
+            width,
+            height,
+            "frame"
+        );
     }
 
     /// Changes the visible guest area.

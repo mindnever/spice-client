@@ -168,7 +168,14 @@ impl ImageStore {
             }
             data => {
                 tracing::trace!(image_type = desc.image_type, desc.width, desc.height, "decoding image");
-                Arc::new(self.decode(desc.width, desc.height, data)?)
+                match data {
+                    // GLZ images are shared with the dictionary window, not copied.
+                    ImageData::GlzRgb(d) => self.glz(|w| w.decode(d))?,
+                    ImageData::ZlibGlzRgb { glz_size, data } => {
+                        self.glz(|w| spice_codecs::decode_zlib_glz(w, *glz_size, data))?
+                    }
+                    data => Arc::new(self.decode(desc.width, desc.height, data)?),
+                }
             }
         };
         let lossy = matches!(image.data, ImageData::Jpeg(_) | ImageData::JpegAlpha { .. });
@@ -202,17 +209,17 @@ impl ImageStore {
                 let palette = self.palette(palette, *flags)?;
                 spice_codecs::decode_lz(data, palette.as_deref())?
             }
-            ImageData::GlzRgb(d) => self.glz(|w| w.decode(d))?,
-            ImageData::ZlibGlzRgb { glz_size, data } => {
-                self.glz(|w| spice_codecs::decode_zlib_glz(w, *glz_size, data))?
-            }
             ImageData::Jpeg(d) => spice_codecs::decode_jpeg(d)?,
             ImageData::JpegAlpha { top_down, jpeg_size, data } => {
                 spice_codecs::decode_jpeg_alpha(data, *jpeg_size, *top_down)?
             }
             ImageData::Lz4(d) => spice_codecs::decode_lz4(d, width, height)?,
             ImageData::Unknown(_) => return Err(DrawError::Unsupported("unknown image type")),
-            ImageData::Surface(_) | ImageData::FromCache | ImageData::FromCacheLossless => {
+            ImageData::Surface(_)
+            | ImageData::FromCache
+            | ImageData::FromCacheLossless
+            | ImageData::GlzRgb(_)
+            | ImageData::ZlibGlzRgb { .. } => {
                 unreachable!("handled by the caller")
             }
         })
@@ -220,7 +227,10 @@ impl ImageStore {
 
     /// Runs a GLZ decode, waiting (briefly) for images still being decoded
     /// by another display channel.
-    fn glz(&self, mut decode: impl FnMut(&mut GlzWindow) -> spice_codecs::Result<Pixmap>) -> Result<Pixmap, DrawError> {
+    fn glz(
+        &self,
+        mut decode: impl FnMut(&mut GlzWindow) -> spice_codecs::Result<Arc<Pixmap>>,
+    ) -> Result<Arc<Pixmap>, DrawError> {
         let deadline = Instant::now() + GLZ_WAIT;
         let mut window = self.shared.glz.lock().expect("glz lock");
         loop {

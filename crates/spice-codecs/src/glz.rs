@@ -6,6 +6,7 @@
 //! far back the window must reach, which drives eviction.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::lz::{
     AlphaUnit, ByteReader, LZ_MAGIC, LZ_VERSION, LzType, Rgb16Unit, Rgb32Unit, Unit, copy_within, finish_rows,
@@ -17,10 +18,36 @@ const MAX_COPY: u32 = 32;
 
 #[derive(Debug)]
 struct GlzImage {
-    /// Decoded pixels in stream order (including palette row padding).
-    pixels: Vec<u32>,
+    /// The decoded image, shared with the caller (no second copy is kept).
+    pixmap: Arc<Pixmap>,
+    /// Whether stream order is top-down; otherwise stream row `r` is image
+    /// row `height - 1 - r`.
+    top_down: bool,
     /// Distance (in image ids) to the oldest image this one may still reference.
     win_head_dist: u32,
+}
+
+impl GlzImage {
+    /// Calls `f` with consecutive runs of the pixels at stream positions
+    /// `ofs..ofs + len` (references address images in stream order).
+    fn stream_runs(&self, ofs: usize, len: usize, mut f: impl FnMut(&[u32])) -> Result<()> {
+        let p = &*self.pixmap;
+        let (w, h) = (p.width as usize, p.height as usize);
+        let end = ofs.checked_add(len).filter(|&end| end <= w * h);
+        let end = end.ok_or(CodecError::Corrupt("glz reference past image end"))?;
+        if self.top_down {
+            f(&p.data[ofs..end]);
+            return Ok(());
+        }
+        let mut pos = ofs;
+        while pos < end {
+            let (row, col) = (pos / w, pos % w);
+            let n = (w - col).min(end - pos);
+            f(&p.data[(h - 1 - row) * w + col..][..n]);
+            pos += n;
+        }
+        Ok(())
+    }
 }
 
 /// The GLZ dictionary window: recently decoded images keyed by their GLZ id.
@@ -107,7 +134,7 @@ impl GlzWindow {
     /// that has not arrived yet (possible with several display channels); the
     /// caller may retry once that image has been decoded. The window is left
     /// unchanged on error.
-    pub fn decode(&mut self, data: &[u8]) -> Result<Pixmap> {
+    pub fn decode(&mut self, data: &[u8]) -> Result<Arc<Pixmap>> {
         let mut r = ByteReader::new(data);
         let hdr = GlzHeader::read(&mut r)?;
         let mut pixels = vec![0u32; hdr.row_pixels * hdr.height as usize];
@@ -135,8 +162,11 @@ impl GlzWindow {
             LzType::Xxxa | LzType::A8 => return Err(CodecError::UnsupportedType(hdr.ty as u32)),
         };
 
-        let pixmap = finish_rows(pixels.clone(), hdr.row_pixels, hdr.width, hdr.height, hdr.top_down, format);
-        self.insert(hdr.id, GlzImage { pixels, win_head_dist: hdr.win_head_dist });
+        // GLZ images are never palette-based, so rows carry no padding.
+        debug_assert_eq!(hdr.row_pixels, hdr.width as usize);
+        let pixmap = Arc::new(finish_rows(pixels, hdr.row_pixels, hdr.width, hdr.height, hdr.top_down, format));
+        let image = GlzImage { pixmap: pixmap.clone(), top_down: hdr.top_down, win_head_dist: hdr.win_head_dist };
+        self.insert(hdr.id, image);
         Ok(pixmap)
     }
 
@@ -218,14 +248,14 @@ impl GlzWindow {
                     copy_within::<U>(out, op - ofs, op, len);
                 } else {
                     let ref_id = image_id.checked_sub(image_dist).ok_or(CodecError::Corrupt("glz image distance"))?;
-                    let src = &self.images.get(&ref_id).ok_or(CodecError::GlzMissingImage(ref_id))?.pixels;
-                    let src = src
-                        .get(ofs..)
-                        .and_then(|s| s.get(..len))
-                        .ok_or(CodecError::Corrupt("glz reference past image end"))?;
-                    for (d, s) in out[op..op + len].iter_mut().zip(src) {
-                        *d = U::merge(*s, *d);
-                    }
+                    let src = self.images.get(&ref_id).ok_or(CodecError::GlzMissingImage(ref_id))?;
+                    let mut dst = out[op..op + len].iter_mut();
+                    src.stream_runs(ofs, len, |run| {
+                        // `run` first: zip must not pull a destination pixel it won't fill.
+                        for (s, d) in run.iter().zip(dst.by_ref()) {
+                            *d = U::merge(*s, *d);
+                        }
+                    })?;
                 }
                 op += len;
             } else {
@@ -244,7 +274,7 @@ impl GlzWindow {
 }
 
 /// Decodes a `ZLIB_GLZ_RGB` image: zlib-inflate to `glz_size` bytes, then GLZ.
-pub fn decode_zlib_glz(window: &mut GlzWindow, glz_size: u32, data: &[u8]) -> Result<Pixmap> {
+pub fn decode_zlib_glz(window: &mut GlzWindow, glz_size: u32, data: &[u8]) -> Result<Arc<Pixmap>> {
     let glz = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, glz_size as usize)
         .map_err(|_| CodecError::Corrupt("zlib inflate failed"))?;
     window.decode(&glz)
@@ -293,6 +323,23 @@ mod tests {
         c.extend_from_slice(&[0, 9, 9, 9]);
         win.decode(&c).unwrap();
         assert_eq!(win.len(), 1);
+    }
+
+    #[test]
+    fn cross_reference_into_bottom_up_image() {
+        let mut win = GlzWindow::new();
+        // image 0: 2x2 bottom-up; stream order is rows [1,2] then [3,4]
+        let mut a = header(8, false, 2, 2, 0, 0);
+        a.push(3);
+        for i in 1..=4u8 {
+            a.extend_from_slice(&[i, 0, 0]);
+        }
+        let img_a = win.decode(&a).unwrap();
+        assert_eq!(img_a.data, vec![3, 4, 1, 2], "stored top-down");
+        // image 1: 3x1 copying stream pixels 1..4 of image 0 (crosses a row)
+        let mut b = header(8, true, 3, 1, 1, 1);
+        b.extend_from_slice(&[(3 << 5) | 1, 0, 1]);
+        assert_eq!(win.decode(&b).unwrap().data, vec![2, 3, 4]);
     }
 
     #[test]

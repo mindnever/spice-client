@@ -177,3 +177,32 @@ mod tests {
         blit(&src, Area::whole(10, 10), &mut dst, 2, &Viewport::fit(10, 10, 2, 2));
     }
 }
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use spice_session::PixelFormat;
+
+    /// `cargo test --release -p spice-viewer bench_blit -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_blit() {
+        let (gw, gh) = (1938u32, 1216u32);
+        let src = Pixmap::from_data(gw, gh, PixelFormat::Xrgb32, (0..gw * gh).collect());
+        for (ww, wh) in [(1938u32, 1216u32), (3876, 2432)] {
+            let mut dst = vec![0u32; (ww * wh) as usize];
+            let vp = Viewport::fit(gw, gh, ww, wh);
+            let start = std::time::Instant::now();
+            for _ in 0..20 {
+                blit(&src, Area::whole(gw, gh), &mut dst, ww, &vp);
+            }
+            println!("blit {gw}x{gh} -> {ww}x{wh}: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0 / 20.0);
+            let start = std::time::Instant::now();
+            for _ in 0..20 {
+                let copy = dst.clone();
+                std::hint::black_box(copy);
+            }
+            println!("  full-frame copy: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0 / 20.0);
+        }
+    }
+}
