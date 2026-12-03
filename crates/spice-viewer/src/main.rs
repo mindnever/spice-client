@@ -49,6 +49,10 @@ struct Cli {
     /// Do not resize the guest display to match the window.
     #[arg(long)]
     no_resize_guest: bool,
+    /// Use the full resolution of HiDPI screens: one guest pixel per physical
+    /// pixel. Set display scaling in the guest to keep text readable.
+    #[arg(long)]
+    hidpi: bool,
 }
 
 /// The connection named on the command line, if any.
@@ -81,7 +85,7 @@ fn build_connection(cli: &Cli) -> Result<Option<Connection>> {
     } else if let Ok(pw) = std::env::var("SPICE_PASSWORD") {
         config.password = Some(pw);
     }
-    Ok(Some(Connection { config, resize_guest: !cli.no_resize_guest }))
+    Ok(Some(Connection { config, resize_guest: !cli.no_resize_guest, hidpi: cli.hidpi }))
 }
 
 fn main() -> Result<()> {

@@ -28,6 +28,35 @@ const SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
 /// Pixels of trackpad scrolling that make one wheel "click".
 const PIXELS_PER_WHEEL_STEP: f64 = 40.0;
 
+/// Cursor size differences below this are not worth a new cursor image.
+const CURSOR_FACTOR_TOLERANCE: f64 = 0.05;
+
+/// Smallest window (in logical pixels) that HiDPI mode picks by itself.
+const MIN_HIDPI_WINDOW: LogicalSize<f64> = LogicalSize::new(640.0, 480.0);
+
+/// The guest display size to request for a window.
+fn guest_size(window: PhysicalSize<u32>, scale_factor: f64, hidpi: bool) -> (u32, u32) {
+    if hidpi {
+        // Guests often round mode widths to a multiple of 8; asking for one
+        // keeps guest and window pixels 1:1.
+        return (window.width & !7, window.height);
+    }
+    let size: LogicalSize<f64> = window.to_logical(scale_factor);
+    (size.width.round() as u32, size.height.round() as u32)
+}
+
+/// The window size for a guest display: one guest pixel per physical pixel in
+/// HiDPI mode (unless the window would be tiny, as with boot screens), else
+/// one per logical pixel.
+fn window_size(area: Area, scale_factor: f64, hidpi: bool) -> PhysicalSize<u32> {
+    let physical = PhysicalSize::new(area.width, area.height);
+    let logical: LogicalSize<f64> = physical.to_logical(scale_factor);
+    if hidpi && logical.width >= MIN_HIDPI_WINDOW.width && logical.height >= MIN_HIDPI_WINDOW.height {
+        return physical;
+    }
+    LogicalSize::new(f64::from(area.width), f64::from(area.height)).to_physical(scale_factor)
+}
+
 /// Addresses an event to one connection attempt of one viewer window.
 ///
 /// Reconnecting a window bumps its generation, so late events from the
@@ -110,6 +139,8 @@ pub struct Viewer {
     buttons: u16,
     wheel_accum: f64,
     cursor_shape: Option<Arc<CursorShape>>,
+    /// Factor the current system cursor image was resized by.
+    cursor_factor: f64,
     guest_cursor_pos: (i32, i32),
     modifiers: ModifiersState,
     pressed_keys: HashSet<u16>,
@@ -183,6 +214,7 @@ impl Viewer {
             buttons: 0,
             wheel_accum: 0.0,
             cursor_shape: None,
+            cursor_factor: 1.0,
             guest_cursor_pos: (0, 0),
             modifiers: ModifiersState::empty(),
             pressed_keys: HashSet::new(),
@@ -382,11 +414,24 @@ impl Viewer {
         self.window.set_title(&format!("{}{hint}", self.title));
     }
 
-    /// The window size in logical pixels, which is what we ask the guest for.
-    fn logical_window_size(&self) -> (u32, u32) {
-        let w = &self.window;
-        let size: LogicalSize<f64> = w.inner_size().to_logical(w.scale_factor());
-        (size.width.round() as u32, size.height.round() as u32)
+    /// The guest display size that suits the window.
+    fn guest_size_for_window(&self) -> (u32, u32) {
+        guest_size(self.window.inner_size(), self.window.scale_factor(), self.connection.hidpi)
+    }
+
+    /// Switches between logical and physical guest resolution for this session.
+    fn toggle_hidpi(&mut self) {
+        self.connection.hidpi = !self.connection.hidpi;
+        info!(hidpi = self.connection.hidpi, "HiDPI mode");
+        if self.guest_follows_window() {
+            // During startup `settle` sends the size.
+            if !self.startup {
+                self.request_guest_resize();
+            }
+        } else if self.guest.is_some() && self.window.fullscreen().is_none() {
+            self.fit_window_to(self.area);
+        }
+        self.redraw_later();
     }
 
     fn guest_follows_window(&self) -> bool {
@@ -394,7 +439,7 @@ impl Viewer {
     }
 
     fn request_guest_resize(&self) {
-        let (w, h) = self.logical_window_size();
+        let (w, h) = self.guest_size_for_window();
         if self.guest_follows_window()
             && w >= 320
             && h >= 200
@@ -480,14 +525,13 @@ impl Viewer {
         self.redraw_later();
     }
 
-    /// Asks the window manager for a window exactly the size of `area`.
+    /// Asks the window manager for a window that shows `area` unscaled (see `window_size`).
     fn fit_window_to(&mut self, area: Area) {
         let win = self.window.clone();
-        let size = LogicalSize::new(f64::from(area.width), f64::from(area.height));
-        let physical: PhysicalSize<u32> = size.to_physical(win.scale_factor());
+        let physical = window_size(area, win.scale_factor(), self.connection.hidpi);
         if win.inner_size() != physical {
             self.pending_window_size = Some(physical);
-            if let Some(applied) = win.request_inner_size(size) {
+            if let Some(applied) = win.request_inner_size(physical) {
                 self.window_resized(applied);
             }
         }
@@ -616,6 +660,11 @@ impl Viewer {
                     w.set_fullscreen(fs);
                     return;
                 }
+                // Ctrl+Alt+H toggles full HiDPI resolution.
+                KeyCode::KeyH => {
+                    self.toggle_hidpi();
+                    return;
+                }
                 KeyCode::ControlLeft | KeyCode::ControlRight | KeyCode::AltLeft | KeyCode::AltRight if self.grabbed => {
                     self.grab(false);
                 }
@@ -660,8 +709,30 @@ impl Viewer {
 
     // ----- cursor shape --------------------------------------------------
 
+    /// How much to resize the guest cursor so that it matches the picture.
+    fn wanted_cursor_factor(&self) -> f64 {
+        if self.guest.is_none() || self.viewport.width == 0 {
+            return 1.0;
+        }
+        // Cursor image pixels are points on macOS and physical pixels elsewhere.
+        let unit = if cfg!(target_os = "macos") { self.window.scale_factor() } else { 1.0 };
+        let factor = (self.viewport.scale / unit).clamp(0.25, 4.0);
+        if (factor - 1.0).abs() < CURSOR_FACTOR_TOLERANCE { 1.0 } else { factor }
+    }
+
+    /// Resizes the system cursor after the picture scale changed.
+    fn refresh_cursor_size(&mut self, event_loop: &ActiveEventLoop) {
+        if self.mouse_mode == MouseMode::Client
+            && self.cursor_shape.is_some()
+            && (self.wanted_cursor_factor() - self.cursor_factor).abs() >= CURSOR_FACTOR_TOLERANCE
+        {
+            self.set_cursor(event_loop, self.cursor_shape.clone());
+        }
+    }
+
     fn set_cursor(&mut self, event_loop: &ActiveEventLoop, shape: Option<Arc<CursorShape>>) {
         self.cursor_shape = shape.clone();
+        self.cursor_factor = self.wanted_cursor_factor();
         let window = &self.window;
         if self.mouse_mode == MouseMode::Server {
             window.request_redraw();
@@ -669,7 +740,8 @@ impl Viewer {
         }
         match shape {
             Some(s) => {
-                match CustomCursor::from_rgba(s.rgba.clone(), s.width, s.height, s.hot_x, s.hot_y) {
+                let s = render::resize_cursor(&s, self.cursor_factor);
+                match CustomCursor::from_rgba(s.rgba, s.width, s.height, s.hot_x, s.hot_y) {
                     Ok(source) => window.set_cursor(event_loop.create_custom_cursor(source)),
                     Err(e) => warn!("unusable cursor image: {e}"),
                 }
@@ -700,7 +772,7 @@ impl Viewer {
         }
     }
 
-    pub fn window_event(&mut self, event: WindowEvent) {
+    pub fn window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
         // Before the session exists only the password dialog takes input.
         if self.session.is_none() {
             match event {
@@ -725,7 +797,11 @@ impl Viewer {
             }
             return;
         }
+        let redrawn = matches!(event, WindowEvent::RedrawRequested);
         self.session_window_event(event);
+        if redrawn {
+            self.refresh_cursor_size(event_loop);
+        }
     }
 
     fn session_event(&mut self, event_loop: &ActiveEventLoop, event: SessionEvent) {
@@ -741,7 +817,7 @@ impl Viewer {
                 // the guest follows the window, the monitor is (almost
                 // certainly) window-sized, which avoids a flash of the padding.
                 let area = if !self.startup && self.guest_follows_window() {
-                    let (ww, wh) = self.logical_window_size();
+                    let (ww, wh) = self.guest_size_for_window();
                     Area { x: 0, y: 0, width: ww.min(w), height: wh.min(h) }
                 } else {
                     Area::whole(w, h)
@@ -847,5 +923,28 @@ impl Viewer {
             WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_size_per_mode() {
+        let window = PhysicalSize::new(3846, 2161);
+        assert_eq!(guest_size(window, 2.0, false), (1923, 1081));
+        assert_eq!(guest_size(window, 2.0, true), (3840, 2161));
+    }
+
+    #[test]
+    fn window_size_per_mode() {
+        let area = Area::whole(3840, 2160);
+        assert_eq!(window_size(area, 2.0, true), PhysicalSize::new(3840, 2160));
+        assert_eq!(window_size(area, 2.0, false), PhysicalSize::new(7680, 4320));
+        // a boot screen would be tiny at one physical pixel per guest pixel
+        let boot = Area::whole(1024, 768);
+        assert_eq!(window_size(boot, 2.0, true), PhysicalSize::new(2048, 1536));
+        assert_eq!(window_size(boot, 1.0, true), PhysicalSize::new(1024, 768));
     }
 }

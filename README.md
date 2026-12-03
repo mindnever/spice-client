@@ -22,7 +22,16 @@ passwords stay in the Keychain) and takes ad-hoc addresses (`host:port`, `spice:
 **Connect** replaces the session in the current viewer window; **Open in New Window** / **Connect in New Window** adds
 a window. Each window has its own session. The app quits when no viewer window and no manager window are left.
 
-**Keys:** Ctrl+Alt releases the pointer grab (server mouse mode) and Ctrl+Alt+F toggles full screen.
+**Keys:** Ctrl+Alt releases the pointer grab (server mouse mode), Ctrl+Alt+F toggles full screen and Ctrl+Alt+H toggles
+HiDPI mode for the current session.
+
+**HiDPI / 4K screens:** by default one guest pixel covers one *logical* pixel, so on a 2x screen the guest runs at half
+the screen's resolution and is enlarged. `--hidpi` (or "Use full display resolution" in a bookmark) uses one guest pixel
+per *physical* pixel, which is sharp but needs some setup in the guest:
+
+- Set display scaling in the guest (200% for a 2x screen), otherwise text and icons are tiny.
+- Give the guest enough video memory. A 3840x2160 frame takes about 32 MB, so a QXL device with less `vgamem` may refuse
+  the mode; the picture is then scaled to the window as before.
 
 ## Features
 

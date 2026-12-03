@@ -185,7 +185,7 @@ impl ApplicationHandler<AppEvent> for App {
         if matches!(event, WindowEvent::Focused(true)) {
             self.focused = Some(id);
         }
-        viewer.window_event(event);
+        viewer.window_event(event_loop, event);
         self.reap(event_loop, id);
     }
 

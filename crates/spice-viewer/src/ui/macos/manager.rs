@@ -414,7 +414,8 @@ impl Controller {
         let address = self.widgets().address.stringValue().to_string();
         match bookmarks::parse_address(&address) {
             Ok(config) => {
-                self.send(ManagerRequest::Open { connection: Connection { config, resize_guest: true }, new_window })
+                let connection = Connection { config, resize_guest: true, hidpi: false };
+                self.send(ManagerRequest::Open { connection, new_window })
             }
             Err(e) => self.alert("Invalid address", &format!("{e:#}")),
         }

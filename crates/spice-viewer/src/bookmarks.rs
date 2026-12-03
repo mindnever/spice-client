@@ -19,6 +19,8 @@ pub struct Connection {
     pub config: Config,
     /// Resize the guest display to follow the window.
     pub resize_guest: bool,
+    /// Map guest pixels to physical instead of logical window pixels.
+    pub hidpi: bool,
 }
 
 /// A saved connection.
@@ -40,6 +42,8 @@ pub struct Bookmark {
     /// Skip server certificate verification.
     pub insecure: bool,
     pub resize_guest: bool,
+    /// Use the full resolution of HiDPI screens.
+    pub hidpi: bool,
 }
 
 impl Bookmark {
@@ -99,7 +103,7 @@ impl Bookmark {
             config.tls.ca_pem = Some(read_ca(path)?);
         }
         default_port(&mut config);
-        Ok(Connection { config, resize_guest: self.resize_guest })
+        Ok(Connection { config, resize_guest: self.resize_guest, hidpi: self.hidpi })
     }
 
     pub fn display_name(&self) -> &str {
@@ -225,6 +229,7 @@ mod tests {
                 host_subject: Some("CN=vm".into()),
                 insecure: false,
                 resize_guest: false,
+                hidpi: true,
                 ..Default::default()
             },
         ];
@@ -242,6 +247,14 @@ mod tests {
         std::fs::write(&path, "this is [not toml").unwrap();
         assert!(load(&path).is_empty());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn hidpi_is_off_in_old_files() {
+        let file: File = toml::from_str("[[bookmark]]\nid = 1\nhost = \"h\"\nresize_guest = true\n").unwrap();
+        assert!(!file.bookmarks[0].hidpi);
+        assert!(!file.bookmarks[0].connection().unwrap().hidpi);
+        assert!(Bookmark { hidpi: true, ..file.bookmarks[0].clone() }.connection().unwrap().hidpi);
     }
 
     #[test]
