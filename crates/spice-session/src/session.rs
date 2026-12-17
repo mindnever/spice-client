@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use spice_proto::caps::{self, Caps};
 use spice_proto::consts::ChannelType;
 use spice_proto::msg::inputs::MouseButton;
+use spice_usbredir::DeviceId;
 use tokio::sync::{mpsc, watch};
 
 use crate::display::DisplayShared;
@@ -12,6 +13,7 @@ use crate::inputs::{InputCommand, LockKeys};
 use crate::link::LinkParams;
 use crate::main_channel::{self, MainCommand};
 use crate::transport::Connector;
+use crate::usb::{self, OpenDevice, UsbCommand};
 use crate::{ClipboardContent, Config, EventSink, Result};
 
 /// State shared by all channel tasks of a session.
@@ -22,6 +24,7 @@ pub(crate) struct Shared {
     pub shutdown: watch::Receiver<bool>,
     /// Handed to the inputs channel once it is linked.
     pub inputs_rx: Mutex<Option<mpsc::UnboundedReceiver<InputCommand>>>,
+    pub usb: mpsc::UnboundedSender<UsbCommand>,
 }
 
 impl Shared {
@@ -47,6 +50,12 @@ impl Session {
     /// returned here; later failures are reported as
     /// [`SessionEvent::Disconnected`](crate::SessionEvent::Disconnected).
     pub async fn connect(config: Config, events: EventSink) -> Result<SessionHandle> {
+        Self::connect_with_usb(config, events, Arc::new(spice_usbredir::open)).await
+    }
+
+    /// Like [`connect`](Self::connect), with another source of USB devices (for tests).
+    #[doc(hidden)]
+    pub async fn connect_with_usb(config: Config, events: EventSink, open_usb: OpenDevice) -> Result<SessionHandle> {
         config.validate()?;
         let link =
             LinkParams { connector: Connector::new(&config)?, password: config.password.clone().unwrap_or_default() };
@@ -55,6 +64,7 @@ impl Session {
 
         let (main_tx, main_rx) = mpsc::unbounded_channel();
         let (inputs_tx, inputs_rx) = mpsc::unbounded_channel();
+        let (usb_tx, usb_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let shared = Arc::new(Shared {
             link,
@@ -62,9 +72,11 @@ impl Session {
             display: Arc::new(DisplayShared::new()),
             shutdown: shutdown_rx,
             inputs_rx: Mutex::new(Some(inputs_rx)),
+            usb: usb_tx.clone(),
         });
+        tokio::spawn(usb::run(shared.clone(), open_usb, usb_rx));
         tokio::spawn(main_channel::run(shared, main, main_rx, shutdown_tx));
-        Ok(SessionHandle { main: main_tx, inputs: inputs_tx })
+        Ok(SessionHandle { main: main_tx, inputs: inputs_tx, usb: usb_tx })
     }
 }
 
@@ -74,6 +86,7 @@ impl Session {
 pub struct SessionHandle {
     main: mpsc::UnboundedSender<MainCommand>,
     inputs: mpsc::UnboundedSender<InputCommand>,
+    usb: mpsc::UnboundedSender<UsbCommand>,
 }
 
 impl SessionHandle {
@@ -116,6 +129,18 @@ impl SessionHandle {
         if !content.is_empty() {
             let _ = self.main.send(MainCommand::ClipboardOffer(content));
         }
+    }
+
+    /// Makes a local USB device available to the guest. Answered by
+    /// [`UsbEvent::Attached`](crate::UsbEvent::Attached) or
+    /// [`UsbEvent::Detached`](crate::UsbEvent::Detached).
+    pub fn usb_attach(&self, device: DeviceId) {
+        let _ = self.usb.send(UsbCommand::Attach(device));
+    }
+
+    /// Takes a forwarded USB device back.
+    pub fn usb_detach(&self, device: DeviceId) {
+        let _ = self.usb.send(UsbCommand::Detach(device));
     }
 
     /// Ends the session.

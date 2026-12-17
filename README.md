@@ -1,8 +1,9 @@
 # spice-client
 
 A native [SPICE](https://www.spice-space.org/) remote desktop client written in Rust:
-safe Rust throughout (`unsafe_code = "deny"`), and the image codecs are pure-Rust ports. The only exception is
-the Objective-C class behind the macOS connection manager (`crates/spice-viewer/src/ui/macos/manager.rs`).
+safe Rust throughout (`unsafe_code = "deny"`), and the image codecs are pure-Rust ports. The only exceptions are
+the Objective-C class behind the macOS connection manager (`crates/spice-viewer/src/ui/macos/manager.rs`) and the
+`IOUSBHost` backend for USB redirection (`crates/spice-usbredir/src/macos.rs`).
 
 ```sh
 cargo run --release -p spice-viewer -- spice://host:5900
@@ -33,20 +34,49 @@ per *physical* pixel, which is sharp but needs some setup in the guest:
 - Give the guest enough video memory. A 3840x2160 frame takes about 32 MB, so a QXL device with less `vgamem` may refuse
   the mode; the picture is then scaled to the window as before.
 
+## USB redirection (macOS)
+
+Pick devices in the **USB** menu; they go to the guest of the current viewer window until you untick them, unplug them or
+close the window. On the command line:
+
+```sh
+spice-viewer --list-usb                                  # VID:PID[:SERIAL] of the connected devices
+spice-viewer spice://host:5900 --usb 1366:0101           # repeat --usb for more devices
+```
+
+The virtual machine needs a USB controller and one redirection channel per device. For QEMU:
+
+```
+-device qemu-xhci
+-chardev spicevmc,name=usbredir,id=usb1 -device usb-redir,chardev=usb1
+```
+
+or `<redirdev bus='usb' type='spicevmc'/>` in libvirt.
+
+**Which devices work:** a device that no macOS driver and no other program uses (debug probes, measurement devices,
+programmers…) needs no special rights. macOS only lets a program take a device away from its driver (disks, keyboards,
+webcams, audio) if it runs as root or has the `com.apple.vm.device-access` entitlement, which Apple grants to signed apps.
+Without either, such devices are reported as in use. Running the viewer with `sudo` is good for a test, but it may not
+find your bookmarks and saved passwords.
+
+Every transfer crosses the network, so latency limits the throughput of devices that wait for each answer. Isochronous
+devices (audio, webcams) need a fast, steady connection. USB 3 bulk streams are not supported.
+
 ## Features
 
 | Area | Supported |
 |---|---|
 | Transport | TCP, TLS (rustls) with CA / host-name / host-subject verification, ticket auth (RSA-OAEP) |
 | Launch | `spice://` and `spice+tls://` URIs, `.vv` connection files, bookmarks and ad-hoc addresses (macOS manager), several windows |
-| Channels | main, display, inputs, cursor |
+| Channels | main, display, inputs, cursor, usbredir |
 | Images | QUIC, LZ, GLZ (shared dictionary), zlib-GLZ, LZ4, JPEG, JPEG+alpha, raw bitmaps, image and palette caches |
 | Drawing | fill (solid and pattern), copy, blend, opaque, transparent, alpha blend, copy-bits, blackness/whiteness/invert, 1-bit masks, clipping, 16/32-bit surfaces |
 | Video | MJPEG streams |
 | Input | PC/XT scancodes, client mouse mode (absolute) and server mouse mode (pointer grab, relative), wheel, motion flow control |
+| USB redirection | macOS only: control, bulk, interrupt and isochronous transfers, several devices |
 | Guest agent | resizes the guest to fit the window, two-way text clipboard (with CRLF conversion) |
 
-**Not supported:** audio, USB redirection, smartcard and webdav channels, SASL, H.264/VP8 streams, rop3/stroke/text/composite drawing commands, migration.
+**Not supported:** audio, USB redirection on Linux and Windows, smartcard and webdav channels, SASL, H.264/VP8 streams, rop3/stroke/text/composite drawing commands, migration.
 The client does not advertise these capabilities, so a server will not use them.
 
 ## Layout
@@ -55,6 +85,7 @@ The client does not advertise these capabilities, so a server will not use them.
 crates/
   spice-proto/    wire format: link handshake, per-channel messages, VDAgent protocol (no I/O)
   spice-codecs/   image decoders -> Pixmap (0xAARRGGBB, top-down)
+  spice-usbredir/ USB redirection host: usbredir protocol, transfer handling, macOS IOUSBHost backend
   spice-session/  tokio session: transport/TLS, channel engine, software canvas, agent
   spice-viewer/   winit + softbuffer window, keymap, clipboard (arboard)
 ```
@@ -74,4 +105,11 @@ cargo test --workspace
 
   ```sh
   SPICE_PASSWORD=pw cargo run -p spice-session --example snapshot -- spice://host:5900 out.ppm 10
+  ```
+- **USB redirection:** the host is tested with a scripted device, and `crates/spice-session/tests/usb.rs` forwards a fake
+  device to a mock server. To test with a real device that no driver uses (it is reset):
+
+  ```sh
+  USB_TEST=1366:0101 cargo test -p spice-usbredir --test live -- --ignored --nocapture
+  SPICE_USB=1366:0101 cargo run -p spice-session --example snapshot -- spice://host:5900 out.ppm 10
   ```

@@ -1,10 +1,11 @@
 //! One viewer window: connects to a server, renders the guest display and
 //! forwards input. The [`crate::app::App`] owns any number of these.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
+use spice_session::usb_devices::DeviceId;
 use spice_session::{CursorShape, MouseButton, MouseMode, Session, SessionEvent, SessionHandle, SharedSurface};
 use tracing::{info, warn};
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -18,6 +19,7 @@ use crate::bookmarks::Connection;
 use crate::clipboard::ClipboardSync;
 use crate::render::{self, Area, Viewport};
 use crate::ui::{self, Canvas, PasswordReply, Prompt, PromptAction, Text};
+use crate::usb::{UsbMenu, UsbState};
 use crate::{keychain, keymap, locks};
 
 type Surface = softbuffer::Surface<Arc<Window>, Arc<Window>>;
@@ -145,6 +147,7 @@ pub struct Viewer {
     modifiers: ModifiersState,
     pressed_keys: HashSet<u16>,
 
+    usb: UsbState,
     agent_connected: bool,
     /// Startup phase: the window adopts the guest's display size. It ends
     /// once the display has been stable for `SETTLE_DELAY`.
@@ -192,6 +195,7 @@ impl Viewer {
         let account = keychain::account(config);
         let password_source = if config.password.is_some() { PasswordSource::Given } else { PasswordSource::Empty };
         let title = title_for(&connection);
+        let usb = UsbState::new(connection.usb.clone());
         Self {
             shared,
             generation,
@@ -218,6 +222,7 @@ impl Viewer {
             guest_cursor_pos: (0, 0),
             modifiers: ModifiersState::empty(),
             pressed_keys: HashSet::new(),
+            usb,
             agent_connected: false,
             startup: true,
             settle_generation: 0,
@@ -336,6 +341,7 @@ impl Viewer {
                 info!(account = self.account, "connected");
                 session.sync_lock_keys(locks::local());
                 self.session = Some(session);
+                self.usb.attach_requested(self.session.as_ref());
                 self.prompt = None;
                 if let PasswordSource::Typed { password, remember } = &self.password_source {
                     let (account, password, remember) = (self.account.clone(), password.clone(), *remember);
@@ -707,6 +713,38 @@ impl Viewer {
         }
     }
 
+    // ----- USB -----------------------------------------------------------
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn set_usb_forwarded(&mut self, device: DeviceId, forward: bool) {
+        if let Some(session) = &self.session {
+            self.usb.set_forwarded(session, device, forward);
+        }
+    }
+
+    /// USB problems to show to the user.
+    pub fn take_usb_error(&mut self) -> Option<String> {
+        self.usb.take_error()
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn usb_devices(&self) -> &BTreeSet<DeviceId> {
+        self.usb.devices()
+    }
+
+    /// The "USB" menu while this is the current window.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn usb_menu(&self) -> UsbMenu {
+        // The channels are known shortly after the session has started.
+        let channels = self.session.as_ref().and(self.usb.channels());
+        UsbMenu {
+            window: channels.map(|_| self.title.clone()),
+            channels: channels.unwrap_or(0),
+            here: self.usb.devices().clone(),
+            elsewhere: BTreeSet::new(),
+        }
+    }
+
     // ----- cursor shape --------------------------------------------------
 
     /// How much to resize the guest cursor so that it matches the picture.
@@ -866,6 +904,10 @@ impl Viewer {
                         self.request_guest_resize();
                     }
                 }
+            }
+            SessionEvent::Usb(event) => {
+                self.usb.event(event);
+                self.usb.attach_requested(self.session.as_ref());
             }
             SessionEvent::Clipboard(content) => self.shared.clipboard_sync.set_local(content),
             SessionEvent::Disconnected(error) => {

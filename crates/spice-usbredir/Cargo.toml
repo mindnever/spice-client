@@ -1,0 +1,26 @@
+[package]
+name = "spice-usbredir"
+description = "USB redirection (usbredir) host: protocol, transfer handling and the macOS IOUSBHost backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+spice-proto.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+objc2.workspace = true
+objc2-core-foundation.workspace = true
+objc2-foundation.workspace = true
+objc2-io-kit = { workspace = true, features = ["usb"] }
+objc2-io-usb-host.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

@@ -60,6 +60,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let handle = Session::connect(config, sink).await?;
     tokio::time::sleep(Duration::from_secs(seconds)).await;
+    // Forward a USB device: SPICE_USB=VID:PID[:SERIAL].
+    let mut usb = None;
+    if let Ok(selector) = std::env::var("SPICE_USB") {
+        let selector: spice_session::usb_devices::DeviceSelector = selector.parse()?;
+        let devices = spice_session::usb_devices::list_devices();
+        let device = selector.select(&devices)?;
+        println!("request: forward {}", device.name());
+        handle.usb_attach(device.id);
+        usb = Some(device.id);
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+    }
     // Ask the guest agent for each resolution in SPICE_RESIZE ("1280x800,1024x768").
     for size in std::env::var("SPICE_RESIZE").unwrap_or_default().split(',').filter(|s| !s.is_empty()) {
         let (w, h) = size.split_once('x').ok_or("SPICE_RESIZE: expected WxH")?;
@@ -107,6 +118,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!("wrote {}x{} (surface {}x{}) to {out}", rect.width(), rect.height(), pixmap.width, pixmap.height);
+    if let Some(device) = usb {
+        handle.usb_detach(device);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
     handle.disconnect();
     tokio::time::sleep(Duration::from_millis(200)).await;
     Ok(())

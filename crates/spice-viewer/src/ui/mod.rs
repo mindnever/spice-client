@@ -7,8 +7,12 @@ mod prompt;
 
 pub use canvas::{Canvas, Text};
 #[cfg(target_os = "macos")]
-pub use macos::{Manager, ask_password};
+pub use macos::{Manager, ask_password, show_usb_error};
 pub use prompt::{Prompt, PromptAction};
+
+/// Without a native dialog the log has to do.
+#[cfg(not(target_os = "macos"))]
+pub fn show_usb_error(_window: winit::window::WindowId, _message: &str) {}
 
 /// The user's answer to a password request.
 #[derive(Debug, Clone, PartialEq, Eq)]

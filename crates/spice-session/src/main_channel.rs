@@ -16,6 +16,7 @@ use crate::agent::{Agent, AgentOutput};
 use crate::channel::{self, Sender};
 use crate::link::LinkedChannel;
 use crate::session::{Shared, shutdown_signal};
+use crate::usb::UsbCommand;
 use crate::{ClipboardContent, Error, MouseMode, Result, SessionEvent, cursor, display, inputs};
 
 /// Window resizes are coalesced for this long before reconfiguring the guest.
@@ -122,8 +123,13 @@ impl MainChannel {
                     return;
                 };
                 for ch in list {
-                    spawn_channel(self.shared.clone(), session_id, ch);
+                    if ch.known_type() == Some(ChannelType::UsbRedir) {
+                        let _ = self.shared.usb.send(UsbCommand::Channel { session_id, id: ch.id });
+                    } else {
+                        spawn_channel(self.shared.clone(), session_id, ch);
+                    }
                 }
+                let _ = self.shared.usb.send(UsbCommand::Announced);
             }
             ServerMsg::MouseMode { current, .. } => self.emit_mouse_mode(current),
             ServerMsg::AgentConnected => self.agent_connected(self.agent_tokens),

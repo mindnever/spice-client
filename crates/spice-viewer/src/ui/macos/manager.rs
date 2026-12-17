@@ -1,5 +1,5 @@
 //! The connection manager window: bookmarks, ad-hoc addresses and the
-//! "Connection" menu.
+//! "Connection" and "USB" menus.
 //!
 //! AppKit reports button clicks, table data requests and window events to an
 //! Objective-C object, so this file declares one (`Controller`) with objc2's
@@ -17,11 +17,13 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel}
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType,
-    NSBezelStyle, NSBorderType, NSButton, NSControlTextEditingDelegate, NSEventModifierFlags, NSFont, NSMenu,
-    NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSResponder, NSScrollView, NSTableColumn, NSTableView,
-    NSTableViewDataSource, NSTableViewDelegate, NSTextField, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSBezelStyle, NSBorderType, NSButton, NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate,
+    NSEventModifierFlags, NSFont, NSMenu, NSMenuDelegate, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel,
+    NSResponder, NSScrollView, NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTextField,
+    NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{NSInteger, NSNotification, NSString};
+use spice_session::usb_devices::{DeviceInfo, can_capture, list_devices};
 use tracing::warn;
 use winit::event_loop::EventLoopProxy;
 
@@ -30,6 +32,7 @@ use super::rect;
 use crate::app::{AppEvent, ManagerRequest};
 use crate::bookmarks::{self, Bookmark, Connection};
 use crate::keychain;
+use crate::usb::{MenuState, UsbMenu};
 
 const WIDTH: f64 = 600.0;
 const HEIGHT: f64 = 480.0;
@@ -55,6 +58,9 @@ struct Ivars {
     shown: Cell<bool>,
     /// CA path field of the editor sheet currently shown (for "Choose…").
     ca_field: RefCell<Option<Retained<NSTextField>>>,
+    usb: RefCell<UsbMenu>,
+    /// The devices in the "USB" menu; items refer to them by their tag.
+    usb_devices: RefCell<Vec<DeviceInfo>>,
 }
 
 define_class!(
@@ -135,9 +141,22 @@ define_class!(
         fn choose_certificate_action(&self, _sender: Option<&AnyObject>) {
             self.choose_certificate();
         }
+
+        #[unsafe(method(toggleUsbDevice:))]
+        fn toggle_usb_device_action(&self, item: &NSMenuItem) {
+            self.toggle_usb_device(item.tag());
+        }
     }
 
     unsafe impl NSObjectProtocol for Controller {}
+
+    unsafe impl NSMenuDelegate for Controller {
+        // Sent before the "USB" menu opens.
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            self.fill_usb_menu(menu);
+        }
+    }
 
     unsafe impl NSWindowDelegate for Controller {
         #[unsafe(method(windowWillClose:))]
@@ -187,6 +206,8 @@ impl Controller {
             open: Cell::new(false),
             shown: Cell::new(false),
             ca_field: RefCell::new(None),
+            usb: RefCell::default(),
+            usb_devices: RefCell::default(),
         });
         // SAFETY: `init` is NSObject's designated initialiser.
         unsafe { msg_send![super(this), init] }
@@ -414,7 +435,7 @@ impl Controller {
         let address = self.widgets().address.stringValue().to_string();
         match bookmarks::parse_address(&address) {
             Ok(config) => {
-                let connection = Connection { config, resize_guest: true, hidpi: false };
+                let connection = Connection { config, resize_guest: true, hidpi: false, usb: Vec::new() };
                 self.send(ManagerRequest::Open { connection, new_window })
             }
             Err(e) => self.alert("Invalid address", &format!("{e:#}")),
@@ -570,6 +591,69 @@ impl Controller {
         top.setSubmenu(Some(&menu));
         // After the application menu.
         main.insertItem_atIndex(&top, 1.min(main.numberOfItems()));
+
+        let usb = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("USB"));
+        usb.setAutoenablesItems(false);
+        usb.setDelegate(Some(ProtocolObject::from_ref(self)));
+        let top = NSMenuItem::new(mtm);
+        top.setSubmenu(Some(&usb));
+        main.insertItem_atIndex(&top, 2.min(main.numberOfItems()));
+    }
+
+    // ----- USB menu ----------------------------------------------------------------
+
+    fn fill_usb_menu(&self, menu: &NSMenu) {
+        let mtm = self.mtm();
+        let devices = list_devices();
+        let state = self.ivars().usb.borrow();
+        menu.removeAllItems();
+        let heading = NSMenuItem::new(mtm);
+        heading.setTitle(&NSString::from_str(&state.heading(devices.len())));
+        heading.setEnabled(false);
+        menu.addItem(&heading);
+        for (tag, device) in devices.iter().enumerate() {
+            let Some(MenuState { checked, enabled }) = state.device(device.id) else { continue };
+            let item = NSMenuItem::new(mtm);
+            item.setTitle(&NSString::from_str(&device.name()));
+            item.setTag(tag as NSInteger);
+            item.setState(if checked { NSControlStateValueOn } else { NSControlStateValueOff });
+            item.setEnabled(enabled);
+            // SAFETY: the controller implements the action, which takes the
+            // menu item, and lives for the whole run.
+            unsafe {
+                item.setTarget(Some(self.target()));
+                item.setAction(Some(sel!(toggleUsbDevice:)));
+            }
+            menu.addItem(&item);
+        }
+        drop(state);
+        *self.ivars().usb_devices.borrow_mut() = devices;
+    }
+
+    fn toggle_usb_device(&self, tag: NSInteger) {
+        let device = usize::try_from(tag).ok().and_then(|i| self.ivars().usb_devices.borrow().get(i).cloned());
+        let Some(device) = device else { return };
+        let forward = !self.ivars().usb.borrow().here.contains(&device.id);
+        // Without permission to capture, such devices only give an error.
+        if forward && can_capture() && (device.is_input() || device.is_storage()) && !self.confirm_capture(&device) {
+            return;
+        }
+        self.send(ManagerRequest::Usb { device: device.id, forward });
+    }
+
+    /// Asks before taking a device away that the Mac itself is likely to need.
+    fn confirm_capture(&self, device: &DeviceInfo) -> bool {
+        let alert = NSAlert::new(self.mtm());
+        alert.setAlertStyle(NSAlertStyle::Warning);
+        alert.setMessageText(&NSString::from_str(&format!("Forward “{}”?", device.name())));
+        alert.setInformativeText(&NSString::from_str(if device.is_storage() {
+            "This Mac cannot use the disk while it is forwarded. Eject it first, or data may be lost."
+        } else {
+            "This Mac cannot use the keyboard, mouse or other input device while it is forwarded."
+        }));
+        alert.addButtonWithTitle(&NSString::from_str("Forward"));
+        alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+        alert.runModal() == NSAlertFirstButtonReturn
     }
 }
 
@@ -602,7 +686,7 @@ fn apply_password(bookmark: &Bookmark, edit: &PasswordEdit) {
     }
 }
 
-/// The connection manager window and the "Connection" menu.
+/// The connection manager window and the "Connection" and "USB" menus.
 pub struct Manager(Retained<Controller>);
 
 impl std::fmt::Debug for Manager {
@@ -612,7 +696,7 @@ impl std::fmt::Debug for Manager {
 }
 
 impl Manager {
-    /// Loads the bookmarks and adds the "Connection" menu. Must run on the
+    /// Loads the bookmarks and adds the menus. Must run on the
     /// main thread after the application finished launching.
     pub fn new(proxy: EventLoopProxy<AppEvent>) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
@@ -633,6 +717,11 @@ impl Manager {
     /// Whether the window has been shown in this run.
     pub fn was_shown(&self) -> bool {
         self.0.ivars().shown.get()
+    }
+
+    /// Sets what the "USB" menu shows when it is opened next.
+    pub fn set_usb_menu(&self, menu: UsbMenu) {
+        *self.0.ivars().usb.borrow_mut() = menu;
     }
 
     /// Shows an error as a sheet on the manager window.

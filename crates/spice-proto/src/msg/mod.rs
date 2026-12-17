@@ -10,6 +10,7 @@ pub mod cursor;
 pub mod display;
 pub mod inputs;
 pub mod main;
+pub mod spicevmc;
 
 /// First message type number specific to a channel.
 pub const FIRST_CHANNEL_MSG: u16 = 101;

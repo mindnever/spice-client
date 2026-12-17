@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 spice-proto.workspace = true
 spice-codecs.workspace = true
+spice-usbredir.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true

@@ -22,12 +22,15 @@ mod main_channel;
 mod session;
 mod tls;
 mod transport;
+mod usb;
 
 pub use config::{Config, TlsOptions};
 pub use error::{Error, Result};
-pub use events::{ClipboardContent, CursorShape, EventSink, MouseMode, SessionEvent, SharedSurface};
+pub use events::{ClipboardContent, CursorShape, EventSink, MouseMode, SessionEvent, SharedSurface, UsbEvent};
 pub use inputs::LockKeys;
 pub use session::{Session, SessionHandle};
 pub use spice_codecs::{PixelFormat, Pixmap};
 pub use spice_proto::msg::display::Rect;
 pub use spice_proto::msg::inputs::MouseButton;
+/// USB devices of this computer.
+pub use spice_usbredir as usb_devices;

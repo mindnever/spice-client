@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use spice_codecs::Pixmap;
 use spice_proto::msg::display::Rect;
+use spice_usbredir::DeviceId;
 
 /// A display surface shared between the display channel (writer) and the UI (reader).
 pub type SharedSurface = Arc<Mutex<Pixmap>>;
@@ -43,6 +44,17 @@ impl ClipboardContent {
     pub fn is_empty(&self) -> bool {
         self.text.is_none() && self.png.is_none()
     }
+}
+
+/// Changes to USB redirection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsbEvent {
+    /// Number of devices the virtual machine can take.
+    Channels { total: usize },
+    /// The guest can use the device now.
+    Attached(DeviceId),
+    /// The device is no longer forwarded, or could not be (then with an `error`).
+    Detached { device: DeviceId, error: Option<String> },
 }
 
 /// Notifications from the session to the UI.
@@ -86,6 +98,7 @@ pub enum SessionEvent {
     AgentConnected(bool),
     /// The guest copied something to its clipboard.
     Clipboard(ClipboardContent),
+    Usb(UsbEvent),
     /// The session ended; `None` for a clean disconnect.
     Disconnected(Option<String>),
 }

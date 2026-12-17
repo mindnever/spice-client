@@ -12,6 +12,7 @@ rust-version = "1.88"
 spice-proto = { path = "crates/spice-proto" }
 spice-codecs = { path = "crates/spice-codecs" }
 spice-session = { path = "crates/spice-session" }
+spice-usbredir = { path = "crates/spice-usbredir" }
 
 thiserror = "2"
 anyhow = "1"
@@ -43,6 +44,9 @@ objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 block2 = "0.6"
+objc2-core-foundation = "0.3"
+objc2-io-kit = "0.3"
+objc2-io-usb-host = "0.3"
 png = "0.18"
 serde = { version = "1", features = ["derive"] }
 toml = "1"

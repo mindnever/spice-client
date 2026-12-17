@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use spice_session::usb_devices::DeviceId as UsbDeviceId;
 use tracing::{info, warn};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, WindowEvent};
@@ -27,6 +28,8 @@ pub enum AppEvent {
 pub enum ManagerRequest {
     /// Connect, replacing the session of the current viewer window or in a new one.
     Open { connection: Connection, new_window: bool },
+    /// Start or stop forwarding a USB device to the current viewer window's guest.
+    Usb { device: UsbDeviceId, forward: bool },
     /// The manager window was closed.
     Closed,
 }
@@ -134,10 +137,28 @@ impl App {
         }
     }
 
+    /// Tells the "USB" menu about the current window and its devices.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn update_usb(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(manager) = &self.manager {
+            let current = self.focused.and_then(|id| self.viewers.get(&id));
+            let mut menu = current.map(Viewer::usb_menu).unwrap_or_default();
+            let others = self.viewers.iter().filter(|(id, _)| Some(**id) != self.focused);
+            menu.elsewhere = others.flat_map(|(_, v)| v.usb_devices().iter().copied()).collect();
+            manager.set_usb_menu(menu);
+        }
+    }
+
     fn manager_request(&mut self, event_loop: &ActiveEventLoop, request: ManagerRequest) {
         match request {
             ManagerRequest::Open { connection, new_window: true } => self.open_new(event_loop, connection),
             ManagerRequest::Open { connection, new_window: false } => self.open_here(event_loop, connection),
+            ManagerRequest::Usb { device, forward } => {
+                if let Some(viewer) = self.focused.and_then(|id| self.viewers.get_mut(&id)) {
+                    viewer.set_usb_forwarded(device, forward);
+                }
+            }
             ManagerRequest::Closed => self.exit_if_idle(event_loop),
         }
     }
@@ -174,19 +195,27 @@ impl ApplicationHandler<AppEvent> for App {
                     return; // from a session this window no longer shows
                 }
                 viewer.handle(event_loop, event);
+                if let Some(error) = viewer.take_usb_error() {
+                    crate::ui::show_usb_error(key.window, &error);
+                }
                 self.reap(event_loop, key.window);
             }
             AppEvent::Manager(request) => self.manager_request(event_loop, request),
         }
+        self.update_usb();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(viewer) = self.viewers.get_mut(&id) else { return };
-        if matches!(event, WindowEvent::Focused(true)) {
+        let focused = matches!(event, WindowEvent::Focused(true));
+        if focused {
             self.focused = Some(id);
         }
         viewer.window_event(event_loop, event);
         self.reap(event_loop, id);
+        if focused || !self.viewers.contains_key(&id) {
+            self.update_usb();
+        }
     }
 
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {

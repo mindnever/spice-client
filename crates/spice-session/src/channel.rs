@@ -5,6 +5,9 @@
 //! itself and forwards channel-specific messages over a bounded queue, which
 //! gives natural back-pressure towards the server.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use spice_proto::msg::common::{ClientMsg, ServerMsg};
 use spice_proto::{ClientMessage, MiniHeader};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf};
@@ -31,12 +34,21 @@ pub(crate) struct Incoming {
 #[derive(Debug, Clone)]
 pub(crate) struct Sender {
     tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// Bytes queued but not yet written.
+    queued: Arc<AtomicUsize>,
 }
 
 impl Sender {
     /// Queues a message; returns `false` if the channel is closed.
     pub(crate) fn send(&self, msg: &impl ClientMessage) -> bool {
-        self.tx.send(msg.to_bytes()).is_ok()
+        let bytes = msg.to_bytes();
+        self.queued.fetch_add(bytes.len(), Ordering::Relaxed);
+        self.tx.send(bytes).is_ok()
+    }
+
+    /// Bytes waiting to be written to the connection.
+    pub(crate) fn backlog(&self) -> usize {
+        self.queued.load(Ordering::Relaxed)
     }
 }
 
@@ -47,7 +59,8 @@ pub(crate) fn spawn(linked: LinkedChannel, shutdown: watch::Receiver<bool>) -> (
     let (reader, mut writer) = tokio::io::split(linked.stream);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (in_tx, in_rx) = mpsc::channel(QUEUE_DEPTH);
-    let sender = Sender { tx: out_tx };
+    let queued = Arc::new(AtomicUsize::new(0));
+    let sender = Sender { tx: out_tx, queued: queued.clone() };
 
     tokio::spawn(
         async move {
@@ -56,6 +69,7 @@ pub(crate) fn spawn(linked: LinkedChannel, shutdown: watch::Receiver<bool>) -> (
                     debug!("write failed: {e}");
                     break;
                 }
+                queued.fetch_sub(buf.len(), Ordering::Relaxed);
             }
             let _ = writer.shutdown().await;
         }

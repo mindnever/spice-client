@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use spice_session::Config;
+use spice_session::usb_devices::DeviceSelector;
 use tracing::warn;
 
 /// A connection the viewer can open: server settings plus viewer options.
@@ -21,6 +22,8 @@ pub struct Connection {
     pub resize_guest: bool,
     /// Map guest pixels to physical instead of logical window pixels.
     pub hidpi: bool,
+    /// USB devices to forward (from the command line only).
+    pub usb: Vec<DeviceSelector>,
 }
 
 /// A saved connection.
@@ -103,7 +106,7 @@ impl Bookmark {
             config.tls.ca_pem = Some(read_ca(path)?);
         }
         default_port(&mut config);
-        Ok(Connection { config, resize_guest: self.resize_guest, hidpi: self.hidpi })
+        Ok(Connection { config, resize_guest: self.resize_guest, hidpi: self.hidpi, usb: Vec::new() })
     }
 
     pub fn display_name(&self) -> &str {

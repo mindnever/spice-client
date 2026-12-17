@@ -8,12 +8,14 @@ mod keymap;
 mod locks;
 mod render;
 mod ui;
+mod usb;
 mod viewer;
 
 use anyhow::{Context, Result, bail};
 use bookmarks::Connection;
 use clap::Parser;
 use spice_session::Config;
+use spice_session::usb_devices::{self, DeviceSelector};
 use std::io::BufRead;
 use std::path::PathBuf;
 use winit::event_loop::EventLoop;
@@ -53,14 +55,25 @@ struct Cli {
     /// pixel. Set display scaling in the guest to keep text readable.
     #[arg(long)]
     hidpi: bool,
+    /// Forward this USB device to the guest (can be repeated; hexadecimal ids
+    /// as printed by --list-usb).
+    #[arg(long, value_name = "VID:PID[:SERIAL]")]
+    usb: Vec<DeviceSelector>,
+    /// Print the connected USB devices and exit.
+    #[arg(long)]
+    list_usb: bool,
 }
 
 /// The connection named on the command line, if any.
 fn build_connection(cli: &Cli) -> Result<Option<Connection>> {
+    if !cli.usb.is_empty() && !usb_devices::SUPPORTED {
+        bail!("USB redirection is not supported on this platform");
+    }
     let mut config = match (&cli.target, &cli.host) {
         (Some(t), _) if t.contains("://") => Config::from_uri(t)?,
         (Some(t), _) => Config::from_vv_file(t.as_ref())?,
         (None, Some(host)) => Config { host: host.clone(), ..Default::default() },
+        (None, None) if !cli.usb.is_empty() => bail!("--usb needs a server to connect to"),
         (None, None) if cfg!(target_os = "macos") => return Ok(None),
         (None, None) => bail!("give a spice:// URI, a .vv file or --host"),
     };
@@ -85,7 +98,7 @@ fn build_connection(cli: &Cli) -> Result<Option<Connection>> {
     } else if let Ok(pw) = std::env::var("SPICE_PASSWORD") {
         config.password = Some(pw);
     }
-    Ok(Some(Connection { config, resize_guest: !cli.no_resize_guest, hidpi: cli.hidpi }))
+    Ok(Some(Connection { config, resize_guest: !cli.no_resize_guest, hidpi: cli.hidpi, usb: cli.usb.clone() }))
 }
 
 fn main() -> Result<()> {
@@ -95,6 +108,10 @@ fn main() -> Result<()> {
         )
         .init();
     let cli = Cli::parse();
+    if cli.list_usb {
+        print!("{}", usb::describe_devices(&usb_devices::list_devices()));
+        return Ok(());
+    }
     let initial = build_connection(&cli)?;
 
     let runtime = tokio::runtime::Runtime::new().context("starting runtime")?;
