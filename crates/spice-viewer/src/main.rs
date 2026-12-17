@@ -55,6 +55,10 @@ struct Cli {
     /// pixel. Set display scaling in the guest to keep text readable.
     #[arg(long)]
     hidpi: bool,
+    /// Experimental: let the guest send composite (XRender) drawing commands
+    /// instead of finished images. Only old X11 QXL drivers make use of it.
+    #[arg(long)]
+    experimental_composite: bool,
     /// Forward this USB device to the guest (can be repeated; hexadecimal ids
     /// as printed by --list-usb).
     #[arg(long, value_name = "VID:PID[:SERIAL]")]
@@ -91,6 +95,7 @@ fn build_connection(cli: &Cli) -> Result<Option<Connection>> {
         config.tls.host_subject = cli.host_subject.clone();
     }
     config.tls.insecure |= cli.insecure;
+    config.composite = cli.experimental_composite;
     if cli.password_stdin {
         let mut line = String::new();
         std::io::stdin().lock().read_line(&mut line).context("reading password")?;

@@ -14,6 +14,19 @@ impl Point {
     }
 }
 
+/// A point in 28.4 fixed point, as used by paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PointFix {
+    pub x: i32,
+    pub y: i32,
+}
+
+impl PointFix {
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self { x: r.i32()?, y: r.i32()? })
+    }
+}
+
 /// An axis-aligned rectangle; `right`/`bottom` are exclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rect {
@@ -319,6 +332,130 @@ impl<'a> Source<'a> {
     }
 }
 
+/// `path_flags` of a path segment.
+pub mod path_flags {
+    pub const BEGIN: u8 = 1 << 0;
+    pub const END: u8 = 1 << 1;
+    pub const CLOSE: u8 = 1 << 3;
+    pub const BEZIER: u8 = 1 << 4;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathSegment {
+    pub flags: u8,
+    pub points: Vec<PointFix>,
+}
+
+/// `line_flags`.
+pub mod line_flags {
+    pub const START_WITH_GAP: u8 = 1 << 2;
+    pub const STYLED: u8 = 1 << 3;
+}
+
+/// Line style: dash and gap lengths (28.4 fixed point), used when `STYLED` is set.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LineAttr {
+    pub flags: u8,
+    pub style: Vec<i32>,
+}
+
+impl LineAttr {
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let flags = r.u8()?;
+        let mut style = Vec::new();
+        if flags & line_flags::STYLED != 0 {
+            let n = usize::from(r.u8()?);
+            if let Some(mut p) = r.ptr()? {
+                style = p.array(n, 4, Reader::i32)?;
+            }
+        }
+        Ok(Self { flags, style })
+    }
+}
+
+/// `string_flags`.
+pub mod string_flags {
+    pub const RASTER_A1: u8 = 1 << 0;
+    pub const RASTER_A4: u8 = 1 << 1;
+    pub const RASTER_A8: u8 = 1 << 2;
+    pub const RASTER_TOP_DOWN: u8 = 1 << 3;
+}
+
+/// A rasterised glyph with 1, 4 or 8 bits of coverage per pixel. Rows are
+/// bottom-up unless the string has `RASTER_TOP_DOWN`; each row is padded to a byte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Glyph<'a> {
+    pub render_pos: Point,
+    pub glyph_origin: Point,
+    pub width: u16,
+    pub height: u16,
+    pub data: &'a [u8],
+}
+
+/// The glyphs of a text drawing command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlyphString<'a> {
+    pub flags: u8,
+    /// Bits per pixel: 1, 4 or 8; 0 for vector glyphs, which carry no data.
+    pub bpp: u8,
+    pub glyphs: Vec<Glyph<'a>>,
+}
+
+impl<'a> GlyphString<'a> {
+    fn read(r: &mut Reader<'a>) -> Result<Self> {
+        let count = usize::from(r.u16()?);
+        let flags = r.u8()?;
+        let bpp = if flags & string_flags::RASTER_A1 != 0 {
+            1
+        } else if flags & string_flags::RASTER_A4 != 0 {
+            4
+        } else if flags & string_flags::RASTER_A8 != 0 {
+            8
+        } else {
+            return Ok(Self { flags, bpp: 0, glyphs: Vec::new() });
+        };
+        let glyphs = r.array(count, 20, |r| {
+            let (render_pos, glyph_origin) = (Point::read(r)?, Point::read(r)?);
+            let (width, height) = (r.u16()?, r.u16()?);
+            let row = (usize::from(bpp) * usize::from(width)).div_ceil(8);
+            let data = r.bytes(row * usize::from(height))?;
+            Ok(Glyph { render_pos, glyph_origin, width, height, data })
+        })?;
+        Ok(Self { flags, bpp, glyphs })
+    }
+}
+
+/// `composite_flags`. The low byte is a Render/pixman operator.
+pub mod composite_flags {
+    pub const OP_MASK: u32 = 0xff;
+    pub const SRC_FILTER_SHIFT: u32 = 8;
+    pub const MASK_FILTER_SHIFT: u32 = 11;
+    pub const SRC_REPEAT_SHIFT: u32 = 14;
+    pub const MASK_REPEAT_SHIFT: u32 = 16;
+    pub const COMPONENT_ALPHA: u32 = 1 << 18;
+    pub const HAS_MASK: u32 = 1 << 19;
+    pub const HAS_SRC_TRANSFORM: u32 = 1 << 20;
+    pub const HAS_MASK_TRANSFORM: u32 = 1 << 21;
+    pub const SOURCE_OPAQUE: u32 = 1 << 22;
+    pub const MASK_OPAQUE: u32 = 1 << 23;
+    pub const DEST_OPAQUE: u32 = 1 << 24;
+}
+
+/// An affine transform in 16.16 fixed point: `[t00 t01 t02; t10 t11 t12]`.
+pub type Transform = [i32; 6];
+
+fn read_transform(r: &mut Reader<'_>) -> Result<Transform> {
+    let mut t = [0; 6];
+    for v in &mut t {
+        *v = r.i32()?;
+    }
+    Ok(t)
+}
+
+fn read_point16(r: &mut Reader<'_>) -> Result<Point> {
+    Ok(Point { x: r.i16()?.into(), y: r.i16()?.into() })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DrawOp<'a> {
     Fill {
@@ -374,8 +511,30 @@ pub enum DrawOp<'a> {
     CopyBits {
         src_pos: Point,
     },
-    /// Commands whose payload this client does not interpret.
-    Unsupported(&'static str),
+    Stroke {
+        path: Vec<PathSegment>,
+        attr: LineAttr,
+        brush: Brush<'a>,
+        fore_mode: u16,
+        back_mode: u16,
+    },
+    Text {
+        string: GlyphString<'a>,
+        back_area: Rect,
+        fore_brush: Brush<'a>,
+        back_brush: Brush<'a>,
+        fore_mode: u16,
+        back_mode: u16,
+    },
+    Composite {
+        flags: u32,
+        src: Image<'a>,
+        mask: Option<Image<'a>>,
+        src_transform: Option<Transform>,
+        mask_transform: Option<Transform>,
+        src_origin: Point,
+        mask_origin: Point,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -415,14 +574,55 @@ impl<'a> Draw<'a> {
                 scale_mode: r.u8()?,
                 mask: QMask::read(r)?,
             },
-            310 => DrawOp::Unsupported("stroke"),
-            311 => DrawOp::Unsupported("text"),
+            310 => {
+                let mut p = r.ptr()?.ok_or(ProtoError::Invalid("null stroke path"))?;
+                let n = p.u32()? as usize;
+                let path = p.array(n, 5, |r| {
+                    let flags = r.u8()?;
+                    let count = r.u32()? as usize;
+                    Ok(PathSegment { flags, points: r.array(count, 8, PointFix::read)? })
+                })?;
+                DrawOp::Stroke {
+                    path,
+                    attr: LineAttr::read(r)?,
+                    brush: Brush::read(r)?,
+                    fore_mode: r.u16()?,
+                    back_mode: r.u16()?,
+                }
+            }
+            311 => {
+                let mut p = r.ptr()?.ok_or(ProtoError::Invalid("null text string"))?;
+                DrawOp::Text {
+                    string: GlyphString::read(&mut p)?,
+                    back_area: Rect::read(r)?,
+                    fore_brush: Brush::read(r)?,
+                    back_brush: Brush::read(r)?,
+                    fore_mode: r.u16()?,
+                    back_mode: r.u16()?,
+                }
+            }
             312 => DrawOp::Transparent { src: Source::read(r)?, src_color: r.u32()?, true_color: r.u32()? },
             313 => {
                 let (flags, alpha) = (r.u8()?, r.u8()?);
                 DrawOp::AlphaBlend { flags, alpha, src: Source::read(r)? }
             }
-            318 => DrawOp::Unsupported("composite"),
+            318 => {
+                use composite_flags as f;
+                let flags = r.u32()?;
+                let src = Image::read_ptr(r)?.ok_or(ProtoError::Invalid("null composite source"))?;
+                let mask = if flags & f::HAS_MASK != 0 { Image::read_ptr(r)? } else { None };
+                let src_transform = (flags & f::HAS_SRC_TRANSFORM != 0).then(|| read_transform(r)).transpose()?;
+                let mask_transform = (flags & f::HAS_MASK_TRANSFORM != 0).then(|| read_transform(r)).transpose()?;
+                DrawOp::Composite {
+                    flags,
+                    src,
+                    mask,
+                    src_transform,
+                    mask_transform,
+                    src_origin: read_point16(r)?,
+                    mask_origin: read_point16(r)?,
+                }
+            }
             _ => unreachable!("not a draw message"),
         };
         Ok(Self { base, op })
@@ -661,6 +861,98 @@ mod tests {
         assert_eq!(image.descriptor.id, 5);
         let ImageData::Bitmap { stride, palette, data, .. } = image.data else { panic!() };
         assert_eq!((stride, palette, data.len()), (8, PaletteRef::None, 16));
+    }
+
+    #[test]
+    fn draw_stroke_with_dashes() {
+        let mut w = Writer::new();
+        base(&mut w);
+        let path_at = w.len();
+        w.u32(0); // path pointer
+        w.u8(line_flags::STYLED).u8(2);
+        let style_at = w.len();
+        w.u32(0); // style pointer
+        w.u8(1).u32(0x00ff_0000); // solid brush
+        w.u16(ropd::OP_PUT).u16(0);
+        let style = w.len() as u32;
+        w.i32(3 << 4).i32(1 << 4);
+        let path = w.len() as u32;
+        w.u32(2); // segments
+        w.u8(path_flags::BEGIN).u32(2).i32(0).i32(0).i32(5 << 4).i32(0);
+        w.u8(path_flags::END).u32(1).i32(5 << 4).i32(5 << 4);
+        w.patch_u32(path_at, path);
+        w.patch_u32(style_at, style);
+        let body = w.into_inner();
+
+        let ServerMsg::Draw(draw) = ServerMsg::decode(310, &body).unwrap() else { panic!() };
+        let DrawOp::Stroke { path, attr, brush, fore_mode, .. } = draw.op else { panic!() };
+        assert_eq!(path.len(), 2);
+        assert_eq!(path[0].points, vec![PointFix { x: 0, y: 0 }, PointFix { x: 80, y: 0 }]);
+        assert_eq!(path[1].flags, path_flags::END);
+        assert_eq!(attr.style, vec![48, 16]);
+        assert_eq!((brush, fore_mode), (Brush::Solid(0x00ff_0000), ropd::OP_PUT));
+    }
+
+    #[test]
+    fn draw_text_with_glyphs() {
+        let mut w = Writer::new();
+        base(&mut w);
+        let str_at = w.len();
+        w.u32(0);
+        w.i32(0).i32(0).i32(0).i32(0); // back_area: empty
+        w.u8(1).u32(0xffffff).u8(0); // fore: solid, back: none
+        w.u16(ropd::OP_PUT).u16(ropd::OP_PUT);
+        let string = w.len() as u32;
+        w.u16(2).u8(string_flags::RASTER_A4);
+        w.i32(1).i32(9).i32(0).i32(-2).u16(3).u16(2).bytes(&[0x12, 0x30, 0x45, 0x60]);
+        w.i32(5).i32(9).i32(0).i32(-1).u16(1).u16(1).bytes(&[0xf0]);
+        w.patch_u32(str_at, string);
+        let body = w.into_inner();
+
+        let ServerMsg::Draw(draw) = ServerMsg::decode(311, &body).unwrap() else { panic!() };
+        let DrawOp::Text { string, back_area, fore_brush, back_brush, .. } = draw.op else { panic!() };
+        assert!(back_area.is_empty());
+        assert_eq!((fore_brush, back_brush), (Brush::Solid(0xffffff), Brush::None));
+        assert_eq!((string.bpp, string.glyphs.len()), (4, 2));
+        assert_eq!(string.glyphs[0].data, &[0x12, 0x30, 0x45, 0x60]);
+        assert_eq!(string.glyphs[1].render_pos, Point { x: 5, y: 9 });
+
+        // A glyph array running past the message end is an error.
+        assert!(ServerMsg::decode(311, &body[..body.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn draw_composite_with_mask_and_transform() {
+        let mut w = Writer::new();
+        base(&mut w);
+        let flags = 3 | composite_flags::HAS_MASK | composite_flags::HAS_MASK_TRANSFORM | (1 << 14);
+        w.u32(flags);
+        let src_at = w.len();
+        w.u32(0);
+        let mask_at = w.len();
+        w.u32(0);
+        for v in [0x10000, 0, 5, 0, 0x10000, -7] {
+            w.i32(v);
+        }
+        w.i16(-3).i16(4).i16(1).i16(2);
+        let src = w.len() as u32;
+        w.u64(1).u8(image_type::SURFACE).u8(0).u32(1).u32(1).u32(7);
+        let mask = w.len() as u32;
+        w.u64(2).u8(image_type::SURFACE).u8(0).u32(1).u32(1).u32(8);
+        w.patch_u32(src_at, src);
+        w.patch_u32(mask_at, mask);
+        let body = w.into_inner();
+
+        let ServerMsg::Draw(draw) = ServerMsg::decode(318, &body).unwrap() else { panic!() };
+        let DrawOp::Composite { flags: f, src, mask, src_transform, mask_transform, src_origin, mask_origin } = draw.op
+        else {
+            panic!()
+        };
+        assert_eq!(f, flags);
+        assert_eq!(src.data, ImageData::Surface(7));
+        assert_eq!(mask.unwrap().data, ImageData::Surface(8));
+        assert_eq!((src_transform, mask_transform), (None, Some([0x10000, 0, 5, 0, 0x10000, -7])));
+        assert_eq!((src_origin, mask_origin), (Point { x: -3, y: 4 }, Point { x: 1, y: 2 }));
     }
 
     #[test]

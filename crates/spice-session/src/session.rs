@@ -18,6 +18,8 @@ use crate::{ClipboardContent, Config, EventSink, Result};
 
 /// State shared by all channel tasks of a session.
 pub(crate) struct Shared {
+    /// Offer composite drawing on display channels (experimental).
+    pub composite: bool,
     pub link: LinkParams,
     pub events: EventSink,
     pub display: Arc<DisplayShared>,
@@ -67,6 +69,7 @@ impl Session {
         let (usb_tx, usb_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let shared = Arc::new(Shared {
+            composite: config.composite,
             link,
             events,
             display: Arc::new(DisplayShared::new()),

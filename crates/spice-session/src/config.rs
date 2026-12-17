@@ -29,6 +29,8 @@ pub struct Config {
     pub tls: TlsOptions,
     /// Window title suggested by a `.vv` file.
     pub title: Option<String>,
+    /// Experimental: offer the server composite drawing and A8 surfaces.
+    pub composite: bool,
 }
 
 impl Config {
@@ -94,6 +96,7 @@ impl Config {
             return Err(Error::Config("neither port nor tls-port given".into()));
         }
         Ok(Config {
+            composite: false,
             host,
             port,
             tls_port,

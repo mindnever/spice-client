@@ -362,7 +362,7 @@ pub fn decode_lz(data: &[u8], palette: Option<&Palette>) -> Result<Pixmap> {
         }
         LzType::A8 => {
             decompress(&mut r, &A8Unit, 1, &mut out)?;
-            PixelFormat::Argb32
+            PixelFormat::A8
         }
         ty => {
             let palette = palette.filter(|p| !p.entries.is_empty()).ok_or(CodecError::MissingPalette)?;

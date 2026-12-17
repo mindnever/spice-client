@@ -23,6 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.password = std::env::var("SPICE_PASSWORD").ok().or(config.password);
     config.tls.insecure = std::env::var_os("SPICE_INSECURE").is_some();
     config.tls.host_subject = std::env::var("SPICE_HOST_SUBJECT").ok();
+    config.composite = std::env::var_os("SPICE_COMPOSITE").is_some();
     if let Ok(ca) = std::env::var("SPICE_CA_FILE") {
         config.tls.ca_pem = Some(std::fs::read_to_string(ca)?);
     }

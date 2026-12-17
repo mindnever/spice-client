@@ -186,7 +186,7 @@ fn spawn_channel(shared: Arc<Shared>, session_id: u32, ch: ChannelId) {
         return;
     };
     let channel_caps = match kind {
-        ChannelType::Display => display::channel_caps(),
+        ChannelType::Display => display::channel_caps(shared.composite),
         ChannelType::Inputs | ChannelType::Cursor => Caps::new(),
         _ => {
             debug!(%kind, id = ch.id, "channel type not supported, not connecting");

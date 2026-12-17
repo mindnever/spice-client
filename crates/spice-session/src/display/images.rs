@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use spice_codecs::{BitmapFormat, CodecError, GlzWindow, Palette, Pixmap};
 use spice_proto::msg::display::{
-    Brush, DrawOp, Image, ImageData, PaletteRef, QMask, Rect, Source, bitmap_flags, image_flags,
+    Brush, DrawOp, Image, ImageData, PaletteRef, Point, QMask, Rect, Source, bitmap_flags, image_flags,
 };
 use thiserror::Error;
 
@@ -29,6 +29,8 @@ pub(crate) enum DrawError {
     MissingPalette(u64),
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
+    #[error("unsupported composite operator {0:#x}")]
+    CompositeOp(u8),
 }
 
 /// State shared by all display channels of a session (the server addresses
@@ -57,9 +59,24 @@ struct CachedImage {
 pub(crate) struct Prepared {
     /// Source image and the area of it to use.
     pub src: Option<(Arc<Pixmap>, Rect)>,
-    /// Pattern brush image.
+    /// Pattern brush image (the foreground brush of text).
     pub brush: Option<Arc<Pixmap>>,
+    /// Pattern of the background brush of text.
+    pub back_brush: Option<Arc<Pixmap>>,
     pub mask: Option<Mask>,
+    /// Source and mask of a composite.
+    pub composite_src: Option<Layer>,
+    pub composite_mask: Option<Layer>,
+}
+
+/// A composite input: an image, or the part of a surface that is needed.
+#[derive(Debug)]
+pub(crate) struct Layer {
+    pub pixmap: Arc<Pixmap>,
+    /// Where `pixmap` starts within the whole image.
+    pub offset: Point,
+    /// Size of the whole image.
+    pub size: (u32, u32),
 }
 
 /// Per-channel image state (palettes) plus access to the shared caches.
@@ -94,9 +111,11 @@ impl ImageStore {
     }
 
     /// Decodes all images referenced by a drawing command.
+    /// `bbox_size` is the width and height of the command's bounding box.
     pub(crate) fn prepare(
         &mut self,
         op: &DrawOp<'_>,
+        bbox_size: (i32, i32),
         surfaces: impl Fn(u32) -> Option<SharedSurface>,
     ) -> Result<Prepared, DrawError> {
         let mut p = Prepared::default();
@@ -110,7 +129,31 @@ impl ImageStore {
                 (None, None, Some(mask))
             }
             DrawOp::Transparent { src, .. } | DrawOp::AlphaBlend { src, .. } => (Some(src), None, None),
-            DrawOp::CopyBits { .. } | DrawOp::Unsupported(_) => (None, None, None),
+            DrawOp::Stroke { brush, .. } => (None, Some(brush), None),
+            DrawOp::Text { fore_brush, back_brush, .. } => {
+                if let Brush::Pattern { image, .. } = back_brush {
+                    p.back_brush = Some(self.image(image, &surfaces)?);
+                }
+                (None, Some(fore_brush), None)
+            }
+            DrawOp::Composite { src, mask, src_transform, mask_transform, src_origin, mask_origin, .. } => {
+                let needed = |origin: &Point, transform: &Option<_>| {
+                    transform.is_none().then(|| {
+                        Rect::new(
+                            origin.x,
+                            origin.y,
+                            origin.x.saturating_add(bbox_size.0),
+                            origin.y.saturating_add(bbox_size.1),
+                        )
+                    })
+                };
+                p.composite_src = Some(self.layer(src, needed(src_origin, src_transform), &surfaces)?);
+                if let Some(mask) = mask {
+                    p.composite_mask = Some(self.layer(mask, needed(mask_origin, mask_transform), &surfaces)?);
+                }
+                (None, None, None)
+            }
+            DrawOp::CopyBits { .. } => (None, None, None),
         };
         if let Some(src) = src {
             p.src = self.source(src, &surfaces)?;
@@ -122,6 +165,37 @@ impl ImageStore {
             p.mask = self.mask(mask, &surfaces)?;
         }
         Ok(p)
+    }
+
+    /// A composite input. From a surface only `needed` (in image
+    /// coordinates) is copied when it lies inside the surface; transformed
+    /// inputs (`needed` is `None`) take the whole surface.
+    fn layer(
+        &mut self,
+        image: &Image<'_>,
+        needed: Option<Rect>,
+        surfaces: &impl Fn(u32) -> Option<SharedSurface>,
+    ) -> Result<Layer, DrawError> {
+        if let ImageData::Surface(id) = image.data {
+            let surface = surfaces(id).ok_or(DrawError::MissingSurface(id))?;
+            let surface = surface.lock().expect("surface lock");
+            let size = (surface.width, surface.height);
+            let bounds = Rect::new(0, 0, size.0 as i32, size.1 as i32);
+            if let Some(area) = needed.filter(|r| !r.is_empty() && r.intersect(&bounds) == *r) {
+                let (w, h) = (area.width() as u32, area.height() as u32);
+                let mut crop = Pixmap::new(w, h, surface.format);
+                for y in 0..h {
+                    let row = surface.row(area.top as u32 + y);
+                    crop.row_mut(y).copy_from_slice(&row[area.left as usize..area.right as usize]);
+                }
+                let offset = Point { x: area.left, y: area.top };
+                return Ok(Layer { pixmap: Arc::new(crop), offset, size });
+            }
+            return Ok(Layer { pixmap: Arc::new(surface.clone()), offset: Point::default(), size });
+        }
+        let pixmap = self.image(image, surfaces)?;
+        let size = (pixmap.width, pixmap.height);
+        Ok(Layer { pixmap, offset: Point::default(), size })
     }
 
     fn source(

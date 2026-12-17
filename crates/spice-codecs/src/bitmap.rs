@@ -137,7 +137,8 @@ pub fn decode_bitmap(
         return Err(CodecError::MissingPalette);
     }
     let pixel_format = match format {
-        BitmapFormat::Rgba | BitmapFormat::A8 => PixelFormat::Argb32,
+        BitmapFormat::Rgba => PixelFormat::Argb32,
+        BitmapFormat::A8 => PixelFormat::A8,
         _ => PixelFormat::Xrgb32,
     };
     let mut pixmap = Pixmap::new(width, height, pixel_format);

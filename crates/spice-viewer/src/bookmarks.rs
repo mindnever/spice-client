@@ -47,6 +47,8 @@ pub struct Bookmark {
     pub resize_guest: bool,
     /// Use the full resolution of HiDPI screens.
     pub hidpi: bool,
+    /// Experimental: offer composite drawing to the server.
+    pub experimental_composite: bool,
 }
 
 impl Bookmark {
@@ -102,6 +104,7 @@ impl Bookmark {
         };
         config.tls.host_subject = self.host_subject.clone();
         config.tls.insecure = self.insecure;
+        config.composite = self.experimental_composite;
         if let Some(path) = &self.ca_file {
             config.tls.ca_pem = Some(read_ca(path)?);
         }
@@ -233,6 +236,7 @@ mod tests {
                 insecure: false,
                 resize_guest: false,
                 hidpi: true,
+                experimental_composite: true,
                 ..Default::default()
             },
         ];
@@ -258,6 +262,15 @@ mod tests {
         assert!(!file.bookmarks[0].hidpi);
         assert!(!file.bookmarks[0].connection().unwrap().hidpi);
         assert!(Bookmark { hidpi: true, ..file.bookmarks[0].clone() }.connection().unwrap().hidpi);
+    }
+
+    #[test]
+    fn composite_is_off_by_default() {
+        let file: File = toml::from_str("[[bookmark]]\nid = 1\nhost = \"h\"\n").unwrap();
+        assert!(!file.bookmarks[0].connection().unwrap().config.composite);
+        assert!(!Bookmark::new().experimental_composite);
+        let on = Bookmark { experimental_composite: true, ..file.bookmarks[0].clone() };
+        assert!(on.connection().unwrap().config.composite);
     }
 
     #[test]

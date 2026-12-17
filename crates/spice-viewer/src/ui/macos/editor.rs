@@ -42,6 +42,7 @@ pub struct Form {
     verify: Retained<NSButton>,
     resize: Retained<NSButton>,
     hidpi: Retained<NSButton>,
+    composite: Retained<NSButton>,
     password: Retained<NSSecureTextField>,
     remember: Retained<NSButton>,
 }
@@ -79,7 +80,7 @@ impl Form {
         remember: bool,
         has_saved_password: bool,
     ) -> Self {
-        let rows = 11.0;
+        let rows = 12.0;
         let view = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, WIDTH, rows * ROW));
         // Row 0 is the top one.
         let y = |row: f64| (rows - 1.0 - row) * ROW + 3.0;
@@ -122,14 +123,15 @@ impl Form {
         let verify = checkbox(6.0, "Verify server certificate", !bookmark.insecure);
         let resize = checkbox(7.0, "Resize guest display to window", bookmark.resize_guest);
         let hidpi = checkbox(8.0, "Use full display resolution (HiDPI)", bookmark.hidpi);
+        let composite = checkbox(9.0, "Composite drawing (experimental)", bookmark.experimental_composite);
 
-        label(9.0, "Password:");
-        let password_field = NSSecureTextField::initWithFrame(mtm.alloc(), rect(LABEL_W + GAP, y(9.0), FIELD_W, 24.0));
+        label(10.0, "Password:");
+        let password_field = NSSecureTextField::initWithFrame(mtm.alloc(), rect(LABEL_W + GAP, y(10.0), FIELD_W, 24.0));
         password_field.setStringValue(&NSString::from_str(password));
         let placeholder = if has_saved_password { "Saved in Keychain (unchanged)" } else { "Ask when connecting" };
         password_field.setPlaceholderString(Some(&NSString::from_str(placeholder)));
         view.addSubview(&password_field);
-        let remember = checkbox(10.0, "Remember password in Keychain", remember);
+        let remember = checkbox(11.0, "Remember password in Keychain", remember);
 
         Self {
             view,
@@ -143,6 +145,7 @@ impl Form {
             verify,
             resize,
             hidpi,
+            composite,
             password: password_field,
             remember,
         }
@@ -166,6 +169,7 @@ impl Form {
             insecure: self.verify.state() != NSControlStateValueOn,
             resize_guest: self.resize.state() == NSControlStateValueOn,
             hidpi: self.hidpi.state() == NSControlStateValueOn,
+            experimental_composite: self.composite.state() == NSControlStateValueOn,
         };
         bookmark.validate().map_err(|e| e.to_string())?;
         if let Some(ca) = &bookmark.ca_file
@@ -190,6 +194,7 @@ impl Form {
             insecure: self.verify.state() != NSControlStateValueOn,
             resize_guest: self.resize.state() == NSControlStateValueOn,
             hidpi: self.hidpi.state() == NSControlStateValueOn,
+            experimental_composite: self.composite.state() == NSControlStateValueOn,
         }
     }
 

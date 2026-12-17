@@ -5,6 +5,8 @@ pub enum PixelFormat {
     Xrgb32,
     /// Alpha byte is a straight/premultiplied alpha as delivered by the server.
     Argb32,
+    /// Only the alpha byte is meaningful (`0xAA000000`): A8 images and surfaces.
+    A8,
 }
 
 /// A decoded, top-down image with pixels stored as `0xAARRGGBB`.

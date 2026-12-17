@@ -23,6 +23,12 @@ passwords stay in the Keychain) and takes ad-hoc addresses (`host:port`, `spice:
 **Connect** replaces the session in the current viewer window; **Open in New Window** / **Connect in New Window** adds
 a window. Each window has its own session. The app quits when no viewer window and no manager window are left.
 
+**App bundle (macOS):** `scripts/bundle-macos.sh` builds `target/bundle/SPICE Viewer.app` (release build, app icon,
+ad-hoc signature). `--universal` makes one binary for Apple silicon and Intel; it uses rustup's toolchain and needs
+`rustup target add aarch64-apple-darwin x86_64-apple-darwin`. `BUNDLE_ID` and `SIGN_IDENTITY` override the bundle id
+(`com.slopware.spice-viewer`) and the signing identity. The app opens the connection manager; bookmarks and saved
+passwords are the same ones the command-line binary uses. The icon is drawn by `scripts/make-icon.swift`.
+
 **Keys:** Ctrl+Alt releases the pointer grab (server mouse mode), Ctrl+Alt+F toggles full screen and Ctrl+Alt+H toggles
 HiDPI mode for the current session.
 
@@ -33,6 +39,10 @@ per *physical* pixel, which is sharp but needs some setup in the guest:
 - Set display scaling in the guest (200% for a 2x screen), otherwise text and icons are tiny.
 - Give the guest enough video memory. A 3840x2160 frame takes about 32 MB, so a QXL device with less `vgamem` may refuse
   the mode; the picture is then scaled to the window as before.
+
+**Composite drawing (experimental, off by default):** `--experimental-composite` (or "Composite drawing (experimental)" in
+a bookmark) tells the server that the client can draw XRender composite commands and A8 surfaces. Only guests running
+Xorg with the QXL driver and without kernel mode setting use it. It has not been tested with a real guest.
 
 ## USB redirection (macOS)
 
@@ -70,13 +80,13 @@ devices (audio, webcams) need a fast, steady connection. USB 3 bulk streams are 
 | Launch | `spice://` and `spice+tls://` URIs, `.vv` connection files, bookmarks and ad-hoc addresses (macOS manager), several windows |
 | Channels | main, display, inputs, cursor, usbredir |
 | Images | QUIC, LZ, GLZ (shared dictionary), zlib-GLZ, LZ4, JPEG, JPEG+alpha, raw bitmaps, image and palette caches |
-| Drawing | fill (solid and pattern), copy, blend, opaque, transparent, alpha blend, copy-bits, blackness/whiteness/invert, 1-bit masks, clipping, 16/32-bit surfaces |
+| Drawing | fill (solid and pattern), copy, blend, opaque, rop3, transparent, alpha blend, copy-bits, blackness/whiteness/invert, stroke (cosmetic lines, dashes, Béziers), raster text (1/4/8-bit glyphs), composite (experimental, off by default: Render operators incl. blend modes, transforms, repeat, bilinear filter), 1-bit masks, clipping, 16/32-bit and A8 surfaces |
 | Video | MJPEG streams |
 | Input | PC/XT scancodes, client mouse mode (absolute) and server mouse mode (pointer grab, relative), wheel, motion flow control |
 | USB redirection | macOS only: control, bulk, interrupt and isochronous transfers, several devices |
 | Guest agent | resizes the guest to fit the window, two-way text clipboard (with CRLF conversion) |
 
-**Not supported:** audio, USB redirection on Linux and Windows, smartcard and webdav channels, SASL, H.264/VP8 streams, rop3/stroke/text/composite drawing commands, migration.
+**Not supported:** audio, USB redirection on Linux and Windows, smartcard and webdav channels, SASL, H.264/VP8 streams, vector-glyph text, wide or anti-aliased strokes, migration.
 The client does not advertise these capabilities, so a server will not use them.
 
 ## Layout
@@ -88,6 +98,7 @@ crates/
   spice-usbredir/ USB redirection host: usbredir protocol, transfer handling, macOS IOUSBHost backend
   spice-session/  tokio session: transport/TLS, channel engine, software canvas, agent
   spice-viewer/   winit + softbuffer window, keymap, clipboard (arboard)
+scripts/          macOS app bundle script and icon
 ```
 
 `spice-session` is UI-agnostic. `Session::connect(config, event_sink)` returns a `SessionHandle` for input.

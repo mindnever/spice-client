@@ -18,7 +18,7 @@ Native SPICE remote desktop client in Rust, macOS first. README.md covers usage,
 - macOS UI is native AppKit through objc2 (NSAlert sheets, NSWindow, NSTableView, menus), not drawn into the softbuffer
   window. `ui/prompt.rs` (drawn password prompt) is only the non-macOS fallback.
 - Don't advertise a capability the client can't handle; the server then won't use it.
-- Commit only when asked, to `master`. There is no remote; never push.
+- Commit only when asked, to `master`. Remote `origin` is github.com:mindnever/spice-client (SSH); push only when asked.
 
 ## Checks
 
@@ -30,6 +30,9 @@ cargo test --workspace
 
 There is no CI, so run these by hand before reporting work as done.
 
+`scripts/bundle-macos.sh [--universal]` builds `target/bundle/SPICE Viewer.app`. Homebrew's `cargo` comes first in
+PATH and has no cross targets, so `--universal` calls rustup's `cargo`/`rustc` by path.
+
 - Codec tests compare against fixtures from the C reference encoders (`crates/spice-codecs/tests/fixtures/`) and find
   them through `env!("CARGO_MANIFEST_DIR")`. If they fail with "no ... fixtures found" after the repo has moved,
   run `cargo clean -p spice-codecs`.
@@ -37,7 +40,7 @@ There is no CI, so run these by hand before reporting work as done.
   (resets the device).
 - `crates/spice-session/examples/snapshot.rs` drives a headless session against a live server and writes a PPM. Env:
   `SPICE_PASSWORD`, `SPICE_INSECURE`, `SPICE_CA_FILE`, `SPICE_RESIZE`, `SPICE_CLIPBOARD(_PNG)`, `SPICE_TYPE`,
-  `SPICE_MOTION`, `SPICE_USB`.
+  `SPICE_MOTION`, `SPICE_USB`, `SPICE_COMPOSITE`.
 
 ## Testing against a server
 
