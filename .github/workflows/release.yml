@@ -1,0 +1,51 @@
+# Builds the universal macOS app bundle.
+# Pushing a tag like v0.2.0 publishes it as a GitHub release; running the
+# workflow by hand (Actions → Release → Run workflow) only keeps the zip as a
+# build artifact.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build app bundle
+        run: scripts/bundle-macos.sh --universal
+
+      - name: Zip
+        id: zip
+        run: |
+          name="SPICE-Viewer-${GITHUB_REF_NAME//\//-}-macos-universal.zip"
+          ditto -c -k --sequesterRsrc --keepParent "target/bundle/SPICE Viewer.app" "$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.zip.outputs.name }}
+          path: ${{ steps.zip.outputs.name }}
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "${{ steps.zip.outputs.name }}" \
+            --title "$GITHUB_REF_NAME" --generate-notes

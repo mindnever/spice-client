@@ -29,6 +29,11 @@ ad-hoc signature). `--universal` makes one binary for Apple silicon and Intel; i
 (`com.slopware.spice-viewer`) and the signing identity. The app opens the connection manager; bookmarks and saved
 passwords are the same ones the command-line binary uses. The icon is drawn by `scripts/make-icon.swift`.
 
+**Releases:** pushing a tag `v*` runs `.github/workflows/release.yml`: tests, a universal bundle, and a GitHub release
+with `SPICE-Viewer-<tag>-macos-universal.zip`. Running the workflow by hand keeps the zip as a build artifact only. The
+app is ad-hoc signed and not notarized, so macOS blocks the first launch of a downloaded copy: allow it under System
+Settings → Privacy & Security, or run `xattr -dr com.apple.quarantine "SPICE Viewer.app"`.
+
 **Keys:** Ctrl+Alt releases the pointer grab (server mouse mode), Ctrl+Alt+F toggles full screen and Ctrl+Alt+H toggles
 HiDPI mode for the current session.
 
